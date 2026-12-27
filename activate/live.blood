@@ -24,6 +24,7 @@ priv const RC_OK: i32 = 0i32
 priv const RC_FORWARDED: i32 = 1i32
 priv const RC_NONE: i32 = 2i32
 priv const RC_OPENED: i32 = 3i32
+priv const RC_LAUNCHED: i32 = 4i32
 priv const RC_SMALL: i32 = -17i32
 priv const MAX_FILE_BYTES: u64 = 1048576u64
 
@@ -118,7 +119,7 @@ pub layer ActivationHost.Live: ActivationHost needs { ActivateSys } {
                 size = len
                 continue
             }
-            if rc < RC_OPENED || len > buf.len() { return .None }
+            if (rc != RC_OPENED && rc != RC_LAUNCHED) || len > buf.len() { return .None }
             let event: Option<ActivationEvent> = if rc == RC_OPENED {
                 match try std.text.from_utf8_slice(buf[0u64..len]) {
                     .Ok(url) => .Some(.Opened { url: move url }),
@@ -151,14 +152,34 @@ pub layer SchemeHost.Live: SchemeHost needs { ActivateSys, std.sys.Env } {
         validate_scheme(scheme)?
         validate_app_id(app_id)?
         if std.os.target() is .Wasm { fail .Unsupported }
-        check(ActivateSys.accept(scheme))?
-        if std.os.target() is .Linux { return linux_register(scheme, app_id)? }
-        let buf: Vec<u8> = Vec.filled<u8>(MAX_STATE_BYTES, 0u8)
-        let len = 0u64
-        check(ActivateSys.scheme_register(scheme, app_id, mut buf, mut len))?
-        if len == 0u64 || len > buf.len() { fail .Failed }
-        let lines = (try std.text.from_utf8_slice(buf[0u64..len])).ok() ?? fail .Failed
-        PreviousHandler.from_text("$STATE_HEADER\n$lines")?
+        let saved: PreviousHandler = try {
+            if std.os.target() is .Linux {
+                linux_register(scheme, app_id)?
+            } else {
+                let buf: Vec<u8> = Vec.filled<u8>(MAX_STATE_BYTES, 0u8)
+                let len = 0u64
+                check(ActivateSys.scheme_register(scheme, app_id, mut buf, mut len))?
+                if len == 0u64 || len > buf.len() { fail .Failed }
+                let lines = (try std.text.from_utf8_slice(buf[0u64..len])).ok() ?? fail .Failed
+                PreviousHandler.from_text("$STATE_HEADER\n$lines")?
+            }
+        } catch {
+            ActivationError.AlreadyRegistered => {
+                check(ActivateSys.accept(scheme))?
+                fail .AlreadyRegistered
+            },
+            e => fail e,
+        }
+        let acc = ActivateSys.accept(scheme)
+        if acc != RC_OK {
+            if std.os.target() is .Linux {
+                let _ = try linux_unregister(scheme, saved)
+            } else {
+                let _ = ActivateSys.scheme_unregister(scheme, state_blob(saved))
+            }
+            fail error_of(acc)
+        }
+        saved
     }
 
     fn unregister(scheme: str, restore: PreviousHandler) fails { ActivationError } {

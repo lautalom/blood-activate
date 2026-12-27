@@ -52,6 +52,8 @@ int32_t bact_check_item(const uint8_t *s, size_t n);
 int32_t bact_check_blob(const uint8_t *s, size_t n, size_t max_items, size_t *count);
 void bact_wipe(void *p, size_t n);
 void bact_free(void *p, size_t n);
+/* Lowercase SHA-256 hex digest with trailing NUL. */
+void bact_sha256_hex(const uint8_t *s, size_t n, char out[65]);
 
 /* The queue. `blob` holds NUL-terminated arguments; `cwd` may be empty. With `links_only`, whatever
  * is not an accepted link is dropped when it is taken. */

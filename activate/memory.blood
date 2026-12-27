@@ -120,12 +120,16 @@ priv fn accept_checked(mut st: MemoryState, scheme: str) fails { ActivationError
 
 priv fn register_in(mut st: MemoryState, scheme: str, app_id: str) -> PreviousHandler fails { ActivationError } {
     take_error(mut st)?
-    accept_in(mut st, scheme)?
     let id = desktop_id(app_id, scheme)
     let old: Option<str> = st.handlers.lookup(scheme)
     if old is .Some(h) {
-        if h == id { fail .AlreadyRegistered }
+        if h == id {
+            accept_in(mut st, scheme)?
+            fail .AlreadyRegistered
+        }
     }
+    if !st.schemes.contains(scheme) && st.schemes.len() >= MAX_SCHEMES { fail .Full }
+    accept_in(mut st, scheme)?
     set_handler_in(mut st, scheme, .Some(id.clone()))
     PreviousHandler { handler: move old, installed: move id, undo: [] }
 }
@@ -169,6 +173,7 @@ pub layer ActivationHost.Memory: ActivationHost, SchemeHost, MemoryActivationCtr
 
     fn launch(args: [str], cwd: str) fails { ActivationError } {
         validate_args(args)?
+        validate_item(cwd)?
         std.sync.Shared.with_mutex<MemoryState, Result<(), ActivationError>>(state, |mut st: MemoryState| -> Result<(), ActivationError> { 
             try enqueue_in(mut st, Waiting { args: copy_args(args), cwd: cwd.clone(), links_only: false, had_link: false })
          })?

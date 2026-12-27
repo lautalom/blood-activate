@@ -18,16 +18,16 @@ int32_t bact_instance_paths(const char *id, char *sock, char *lock, size_t cap) 
     @autoreleasepool {
         NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
         if (caches == nil) return BACT_E_UNAVAILABLE;
-        const char *dir = [caches stringByAppendingPathComponent:@(id)].fileSystemRepresentation;
+        const char *dir = [caches stringByAppendingPathComponent:@"bact"].fileSystemRepresentation;
         struct stat st;
-        // The system may have made this folder already for the same bundle id, with mode 0755. The
-        // socket and lock are 0600, so it is enough that nobody else can write here.
         if (mkdir(dir, 0700) != 0 && errno != EEXIST) return BACT_E_UNAVAILABLE;
-        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) != 0) {
+        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
             return BACT_E_UNAVAILABLE;
         }
-        int a = snprintf(sock, cap, "%s/bact.sock", dir);
-        int b = snprintf(lock, cap, "%s/bact.lock", dir);
+        char hex[65];
+        bact_sha256_hex((const uint8_t *)id, strlen(id), hex);
+        int a = snprintf(sock, cap, "%s/%.24s.sock", dir, hex);
+        int b = snprintf(lock, cap, "%s/%.24s.lock", dir, hex);
         return a < 0 || b < 0 || (size_t)a >= cap || (size_t)b >= cap ? BACT_E_UNAVAILABLE : BACT_OK;
     }
 }
@@ -38,33 +38,46 @@ int32_t bact_instance_paths(const char *id, char *sock, char *lock, size_t cap) 
 @implementation BactLinks
 - (void)open:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
     (void)reply;
-    const char *url = [event paramDescriptorForKeyword:keyDirectObject].stringValue.UTF8String;
-    if (url == NULL) return;
-    size_t n = strlen(url);
-    // Too long, or with a control byte: dropped without a word, since a log line could leak it.
-    if (n == 0 || bact_check_item((const uint8_t *)url, n) != BACT_OK) return;
-    (void)bact_queue_push(NULL, 0, (const uint8_t *)url, n + 1, 1);
+    NSString *s = [event paramDescriptorForKeyword:keyDirectObject].stringValue;
+    if (s == nil) return;
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    // Too long, or with a control byte (including embedded NUL): dropped without logging.
+    if (d == nil || d.length == 0 || d.length > BACT_ITEM_MAX) return;
+    if (bact_check_item((const uint8_t *)d.bytes, d.length) != BACT_OK) return;
+    uint8_t buf[BACT_ITEM_MAX + 1];
+    memcpy(buf, d.bytes, d.length);
+    buf[d.length] = 0;
+    (void)bact_queue_push(NULL, 0, buf, d.length + 1, 1);
+    bact_wipe(buf, d.length + 1);
 }
 @end
 
 static BactLinks *g_links;
 
 void bact_primary_started(void) {
-    @autoreleasepool {
-        g_links = [BactLinks new];
-        [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_links
-                                                         andSelector:@selector(open:reply:)
-                                                       forEventClass:kInternetEventClass
-                                                          andEventID:kAEGetURL];
-    }
+    void (^install)(void) = ^{
+        @autoreleasepool {
+            g_links = [BactLinks new];
+            [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_links
+                                                             andSelector:@selector(open:reply:)
+                                                           forEventClass:kInternetEventClass
+                                                              andEventID:kAEGetURL];
+        }
+    };
+    if (NSThread.isMainThread) install();
+    else dispatch_sync(dispatch_get_main_queue(), install);
 }
 
 void bact_primary_stopped(void) {
-    @autoreleasepool {
-        [NSAppleEventManager.sharedAppleEventManager removeEventHandlerForEventClass:kInternetEventClass
-                                                                          andEventID:kAEGetURL];
-        g_links = nil;
-    }
+    void (^remove)(void) = ^{
+        @autoreleasepool {
+            [NSAppleEventManager.sharedAppleEventManager removeEventHandlerForEventClass:kInternetEventClass
+                                                                              andEventID:kAEGetURL];
+            g_links = nil;
+        }
+    };
+    if (NSThread.isMainThread) remove();
+    else dispatch_sync(dispatch_get_main_queue(), remove);
 }
 
 static NSString *text(const uint8_t *s, size_t n) {
@@ -113,11 +126,17 @@ static int32_t set_handler(NSURL *app, NSString *scheme) {
     return ok ? BACT_OK : BACT_E_FAILED;
 }
 
+static BOOL valid_nsstring(NSString *s) {
+    if (s == nil || s.length == 0) return NO;
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    return d != nil && d.length > 0 && bact_check_item((const uint8_t *)d.bytes, d.length) == BACT_OK;
+}
+
 static int32_t give(NSString *s, uint8_t *out, size_t cap, uint64_t *out_n) {
     NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
     *out_n = 0;
     if (d == nil || d.length > cap) return BACT_E_FAILED;
-    memcpy(out, d.bytes, d.length);
+    if (d.length > 0) memcpy(out, d.bytes, d.length);
     *out_n = d.length;
     return BACT_OK;
 }
@@ -132,8 +151,10 @@ int32_t bact_scheme_register(const uint8_t *scheme, size_t scheme_n, const uint8
         NSURL *me = NSBundle.mainBundle.bundleURL;
         NSString *my_id = NSBundle.mainBundle.bundleIdentifier;
         if (my_id == nil || !declared(name)) return BACT_E_NOT_DECLARED;
+        if (!valid_nsstring(my_id)) return BACT_E_FAILED;
         NSURL *old = handler(name);
-        if (old != nil && [name_of(old) isEqualToString:my_id]) {
+        NSString *old_name = old == nil ? nil : name_of(old);
+        if (old != nil && [old_name isEqualToString:my_id]) {
             // Another copy of this app, say in Downloads: this one takes over.
             BOOL same = [old.URLByResolvingSymlinksInPath.path isEqualToString:me.URLByResolvingSymlinksInPath.path];
             if (!same) (void)set_handler(me, name);
@@ -141,8 +162,9 @@ int32_t bact_scheme_register(const uint8_t *scheme, size_t scheme_n, const uint8
         }
         NSMutableString *lines = [NSMutableString stringWithFormat:@"installed=%@\n", my_id];
         if (old != nil) {
-            if ([old.path containsString:@"\n"] || [name_of(old) containsString:@"\n"]) return BACT_E_FAILED;
-            [lines appendFormat:@"handler=%@\nundo.path=%@\n", name_of(old), old.path];
+            NSString *old_path = old.path;
+            if (!valid_nsstring(old_path) || !valid_nsstring(old_name)) return BACT_E_FAILED;
+            [lines appendFormat:@"handler=%@\nundo.path=%@\n", old_name, old_path];
         }
         int32_t rc = give(lines, state, cap, state_n);
         if (rc == BACT_OK) rc = set_handler(me, name);
@@ -157,9 +179,15 @@ int32_t bact_scheme_unregister(const uint8_t *scheme, size_t scheme_n, const uin
     @autoreleasepool {
         NSString *name = text(scheme, scheme_n), *installed = nil, *path = nil;
         for (size_t at = 0; at < state_n; at += strlen((const char *)state + at) + 1) {
-            NSString *line = @((const char *)state + at);
-            if ([line hasPrefix:@"installed="]) installed = [line substringFromIndex:10];
-            if ([line hasPrefix:@"undo.path="]) path = [line substringFromIndex:10];
+            NSString *line = [[NSString alloc] initWithUTF8String:(const char *)state + at];
+            if (line == nil) return BACT_E_STATE;
+            if ([line hasPrefix:@"installed="]) {
+                if (installed != nil) return BACT_E_STATE;
+                installed = [line substringFromIndex:10];
+            } else if ([line hasPrefix:@"undo.path="]) {
+                if (path != nil) return BACT_E_STATE;
+                path = [line substringFromIndex:10];
+            }
         }
         if (installed == nil) return BACT_E_STATE;
         NSURL *now = handler(name);

@@ -4,6 +4,7 @@ Nothing of the user's is touched. On Linux every XDG folder is a temporary one. 
 the application id is new for each run, and on Windows so is the scheme.
 """
 
+import hashlib
 import json
 import os
 import pathlib
@@ -27,11 +28,25 @@ WINDOWS = sys.platform == "win32"
 SECRET = "one-time-token-4711"
 
 
+def mac_paths(app):
+    tag = hashlib.sha256(app.encode("utf-8")).hexdigest()[:24]
+    folder = os.path.expanduser("~/Library/Caches/bact")
+    return folder + "/" + tag + ".sock", folder + "/" + tag + ".lock"
+
+
+def remove_file(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 class Primary:
     """A running `probe run`, with its output lines collected by a thread."""
 
-    def __init__(self, case, args=(), schemes="zulip"):
-        self.p = subprocess.Popen([PROBE, "run", case.app, schemes, "40", *args], env=case.env, cwd=case.tmp,
+    def __init__(self, case, args=(), schemes="zulip", mode="run"):
+        cmd = [PROBE, mode, case.app, schemes, "40", *args]
+        self.p = subprocess.Popen(cmd, env=case.env, cwd=case.tmp,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.lines = []
         self.news = threading.Condition()
@@ -75,10 +90,9 @@ class Case(unittest.TestCase):
             self.sock = os.path.join(self.env["XDG_RUNTIME_DIR"], self.app + ".sock")
             self.lock = os.path.join(self.env["XDG_RUNTIME_DIR"], self.app + ".lock")
         if MAC:
-            folder = os.path.expanduser("~/Library/Caches/" + self.app)
-            self.addCleanup(shutil.rmtree, folder, True)
-            self.sock = folder + "/bact.sock"
-            self.lock = folder + "/bact.lock"
+            self.sock, self.lock = mac_paths(self.app)
+            self.addCleanup(remove_file, self.sock)
+            self.addCleanup(remove_file, self.lock)
 
     def probe(self, *args, ok=True):
         r = subprocess.run([PROBE, *args], env=self.env, cwd=self.tmp, capture_output=True, timeout=30)
@@ -158,7 +172,9 @@ class Instance(Case):
         for _ in range(5):
             self.app = "bact-test-" + uuid.uuid4().hex[:12]
             if MAC:
-                self.addCleanup(shutil.rmtree, os.path.expanduser("~/Library/Caches/" + self.app), True)
+                s, l = mac_paths(self.app)
+                self.addCleanup(remove_file, s)
+                self.addCleanup(remove_file, l)
             all_ = [Primary(self, ["--n", str(i)]) for i in range(8)]
             for x in all_:
                 with x.news:
@@ -189,6 +205,37 @@ class Instance(Case):
             st = os.stat(path)
             self.assertEqual((stat.S_IMODE(st.st_mode), st.st_uid), (0o600, os.geteuid()))
 
+    def test_max_length_app_id(self):
+        self.app = "bact-" + "a" * 59
+        self.assertEqual(len(self.app), 64)
+        if LINUX:
+            rt = os.path.realpath(tempfile.mkdtemp(prefix="br", dir="/tmp"))
+            os.chmod(rt, 0o700)
+            self.addCleanup(shutil.rmtree, rt)
+            self.env["XDG_RUNTIME_DIR"] = rt
+            self.sock = os.path.join(rt, self.app + ".sock")
+            self.lock = os.path.join(rt, self.app + ".lock")
+        if MAC:
+            self.sock, self.lock = mac_paths(self.app)
+            self.addCleanup(remove_file, self.sock)
+            self.addCleanup(remove_file, self.lock)
+        a = self.primary()
+        b = self.launch("zulip://long-id")
+        self.assertEqual(json.loads(b.stdout), ["forwarded"])
+        a.wait(["opened", "zulip://long-id"])
+
+    def test_full_queue_returns_full(self):
+        a = Primary(self, schemes="zulip", mode="hold")
+        a.wait(["primary"])
+        for i in range(64):
+            r = self.launch("--n", str(i))
+            self.assertEqual(json.loads(r.stdout), ["forwarded"])
+        r = self.launch("zulip://" + SECRET, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Full", r.stderr)
+        self.assertNotIn(SECRET, r.stdout + r.stderr)
+        a.kill()
+
     @unittest.skipIf(WINDOWS, "Unix sockets")
     def test_bad_messages_are_refused(self):
         a = self.primary()
@@ -202,11 +249,16 @@ class Instance(Case):
             b"BAC1" + end,
             b"BAC1" + part(b"A", b"zulip://no") + end,
             b"BAC1" + cwd + cwd + end,
+            b"BAC1" + part(b"C", b"/\x00x") + end,
+            b"BAC1" + part(b"C", b"/\x7fx") + end,
+            b"BAC1" + part(b"C", b"/" * 8193) + end,
             b"BAC1" + cwd + part(b"A", b"zulip://no\0") + end,
             b"BAC1" + cwd + part(b"A", b"zulip://no\r\nx") + end,
+            b"BAC1" + cwd + part(b"A", b"zulip://no\x7f") + end,
             b"BAC1" + cwd + part(b"A", b"", 8193),
             b"BAC1" + cwd + part(b"A", b"", 0xFFFFFFFF),
             b"BAC1" + cwd + part(b"A", b"zulip://no") * 65 + end,
+            b"BAC1" + cwd + part(b"E", b"x"),
             b"BAC1" + cwd + part(b"Z", b"") + end,
         ]
         for message in bad:
@@ -333,6 +385,14 @@ class LinuxScheme(Case):
         self.env["APPIMAGE"] = str(app)
         self.assertIn("Unsupported", self.probe("register", "zulip", self.app, ok=False).stderr)
         self.assertFalse(self.list.exists())
+
+    def test_failed_register_does_not_accept_scheme(self):
+        app = pathlib.Path(self.tmp, "100%")
+        shutil.copy("/bin/true", app)
+        self.env["APPIMAGE"] = str(app)
+        r = self.probe("reg-check", "zulip", self.app)
+        lines = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(lines, [["err", "ActivationError.Unsupported"], ["none"]])
 
     def test_second_registration_keeps_the_first_state(self):
         self.register()

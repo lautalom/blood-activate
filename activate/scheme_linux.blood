@@ -91,12 +91,15 @@ priv fn read_or_empty(path: str) -> str needs { ActivateSys } {
 priv fn is_installed(dirs: Dirs, id: str) -> bool needs { ActivateSys } {
     if id.starts_with("/") || id.contains("..") { return false }
     let name = id.clone()
+    let steps = 0u64
     loop {
         for dir in dirs.apps {
             if !read_or_empty("$dir/$name").is_empty() { return true }
         }
+        if steps >= 16u64 { return false }
         let dash = name.find("-") ?? return false
         name = "${name[0u64..dash]}/${name[dash + 1u64..name.len()]}"
+        steps += 1u64
     }
 }
 
@@ -169,7 +172,11 @@ priv fn linux_unregister(scheme: str, restore: PreviousHandler) needs { Activate
     if !id.ends_with(tail) { fail .InvalidState }
     if !((try validate_app_id(id[0u64..id.len() - tail.len()])) is .Ok(_)) { fail .InvalidState }
     let .Some(file) = undo_value(restore, "file") else { fail .InvalidState }
-    if file.contains("/") || !file.ends_with("mimeapps.list") { fail .InvalidState }
+    if file.contains("..") || !file.ends_with("mimeapps.list") { fail .InvalidState }
+    for i in 0u64..file.len() {
+        let b = file.byte(i)
+        if !is_lower(b) && !is_digit(b) && b != 46u8 && b != 95u8 && b != 45u8 { fail .InvalidState }
+    }
     let path = "${dirs.config_home}/$file"
     let text = read_file(path)?
     match try mime_restore(text ?? "", scheme, restore) {

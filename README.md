@@ -78,18 +78,18 @@ Tests provide `activate.ActivationHost.Memory`, which has both services and `Mem
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| Primary | `flock` on `$XDG_RUNTIME_DIR/<app_id>.lock` | `flock` on `~/Library/Caches/<app_id>/bact.lock` | named mutex, per user and session |
-| Transport | `<app_id>.sock`, mode 0600 | `bact.sock`, mode 0600, and `kAEGetURL` | named pipe for the user's SID alone |
+| Primary | `flock` on `$XDG_RUNTIME_DIR/<app_id>.lock` | `flock` on `~/Library/Caches/bact/<hash>.lock` | named mutex, hashed per user, session and app id |
+| Transport | `<app_id>.sock`, mode 0600 | `<hash>.sock`, mode 0600 in a 0700 folder, and `kAEGetURL` | named pipe for the user's SID alone |
 | Peer check | `SO_PEERCRED` | `getpeereid` | pipe DACL and owner SID |
 | Scheme | `mimeapps.list` and a desktop file | `NSWorkspace` | `HKCU\Software\Classes` |
 
 The lock ends with its process, so a primary that crashed or was killed is replaced at the next launch.
 
-Linux: `register` changes one line in `mimeapps.list` under `$XDG_CONFIG_HOME`, or in the `<desktop>-mimeapps.list` that already sets the scheme. It writes `<app_id>-<scheme>-handler.desktop` in `$XDG_DATA_HOME/applications`. `unregister` puts the line back as it was and leaves changes that others made since. Programs whose path has a `%` can't be registered, because GLib doesn't start them from a desktop file.
+Linux: `register` changes one line in `mimeapps.list` under `$XDG_CONFIG_HOME`, or in the `<desktop>-mimeapps.list` that already sets the scheme. It writes `<app_id>-<scheme>-handler.desktop` in `$XDG_DATA_HOME/applications`. New files are created with mode `0600`; existing files keep their mode. Concurrent `mimeapps.list` edits from unrelated processes are not locked. `unregister` puts the line back as it was and leaves changes that others made since, though it removes our `.desktop` file on `NotOwner` too. When `APPIMAGE` is set to an executable absolute path, `register` records that path instead of `/proc/self/exe`. Programs whose path has a `%` can't be registered, because GLib doesn't start them from a desktop file.
 
-macOS: a scheme must be declared under `CFBundleURLTypes` in the app's `Info.plist`. Otherwise `register` fails with `SchemeNotDeclared`, as it does for a program outside a bundle. Launch Services gives a scheme to the only installed app that declares it, so `AlreadyRegistered` is normal there. It has no call for "no handler", so when nobody had the scheme before, `unregister` leaves this app in place. `open -n` starts a second process and sends the link to that one as an event. Its arguments are forwarded, the link is not.
+macOS: the socket name hashes `app_id` to 24 hex characters, so `app_id` up to 64 bytes works for usernames up to 46 bytes under macOS's 104-byte Unix socket path limit. A scheme must be declared under `CFBundleURLTypes` in the app's `Info.plist`. Otherwise `register` fails with `SchemeNotDeclared`, as it does for a program outside a bundle. Launch Services gives a scheme to the only installed app that declares it, so `AlreadyRegistered` is normal there. It has no call for "no handler", so when nobody had the scheme before, `unregister` leaves this app in place. While waiting on `NSWorkspace`, `register` pumps the default run loop on the main thread, so timers and UI callbacks can run re-entrantly. `open -n` starts a second process and sends the link to that one as an event. Its arguments are forwarded, the link is not.
 
-Windows: a handler chosen in Settings has priority over the registry keys that `register` writes. An instance running as administrator can't be reached from a normal one, which gets `AccessDenied`.
+Windows: mutex and pipe names use a 32-hex SHA-256 digest of the user SID, session id and `app_id`, keeping them well below the 256-character pipe limit. A handler chosen in Settings has priority over the registry keys that `register` writes. Programs whose path has a `%` are refused with `Unsupported`. An instance running as administrator can't be reached from a normal one, which gets `AccessDenied`.
 
 ## Untrusted input
 
@@ -102,7 +102,7 @@ Any website can open a link, so treat `Opened` as input from a stranger, and `La
 
 ## Limits
 
-- `release` drops events that were not taken yet, so drain `next` first.
+- `release` drops events that were not taken yet, so drain `next` first. Accepted schemes stay accepted after `release`.
 - The primary has 3 seconds to answer. After that the second launch fails with `Timeout`.
 - File associations, autostart, tray icons, raising windows, Wayland activation tokens, and the Flatpak and Snap portals are not covered.
 

@@ -92,7 +92,7 @@ static int32_t make_parents(char *p) {
 int32_t bact_file_write(const uint8_t *path, size_t path_n, const uint8_t *data, size_t n) {
     char p[BACT_PATH_MAX], real[PATH_MAX], tmp[PATH_MAX + 16];
     struct stat st;
-    mode_t mode = 0644;
+    mode_t mode = 0600;
     if (n > BACT_FILE_MAX) return BACT_E_TOO_LARGE;
     if (!path_of(path, path_n, p)) return BACT_E_ARGUMENT;
     int32_t rc = make_parents(p);

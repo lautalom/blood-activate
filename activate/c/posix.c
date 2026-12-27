@@ -54,24 +54,35 @@ static void shut(int *fd) {
     *fd = -1;
 }
 
+#ifndef __linux__
 static int prepare(int fd) {
     int fl = fcntl(fd, F_GETFL);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
     return fcntl(fd, F_SETFD, FD_CLOEXEC);
 }
+#endif
 
 static int open_pipe(int p[2]) {
+#ifdef __linux__
+    if (pipe2(p, O_NONBLOCK | O_CLOEXEC) != 0) return -1;
+    return 0;
+#else
     if (pipe(p) != 0) return -1;
     if (prepare(p[0]) == 0 && prepare(p[1]) == 0) return 0;
     shut(&p[0]);
     shut(&p[1]);
     return -1;
+#endif
 }
 
 static int open_socket(void) {
+#ifdef __linux__
+    return socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd >= 0 && prepare(fd) != 0) shut(&fd);
     return fd;
+#endif
 }
 
 void bact_wake_set(void) {
@@ -93,18 +104,22 @@ void bact_wake_clear(void) {
 
 int32_t bact_poll_fd(void) { return g.held ? g_wake[0] : -1; }
 
-static int wait_for(int fd, short what, int64_t until) {
+static int wait_for(int fd, short what, int64_t until, int stop_fd) {
     for (;;) {
         int64_t left = until - now_ms();
         if (left <= 0) return 0;
-        struct pollfd p = {fd, what, 0};
-        int n = poll(&p, 1, (int)left);
-        if (n > 0) return 1;
+        struct pollfd p[2] = {{fd, what, 0}, {stop_fd, POLLIN, 0}};
+        nfds_t nfds = stop_fd >= 0 ? 2 : 1;
+        int n = poll(p, nfds, (int)left);
+        if (n > 0) {
+            if (stop_fd >= 0 && p[1].revents != 0) return 0;
+            return p[0].revents != 0;
+        }
         if (n < 0 && errno != EINTR) return 0;
     }
 }
 
-static int send_all(int fd, const uint8_t *b, size_t n, int64_t until) {
+static int send_all(int fd, const uint8_t *b, size_t n, int64_t until, int stop_fd) {
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
@@ -117,7 +132,7 @@ static int send_all(int fd, const uint8_t *b, size_t n, int64_t until) {
         } else if (k < 0 && errno == EINTR) {
             continue;
         } else if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (!wait_for(fd, POLLOUT, until)) return 0;
+            if (!wait_for(fd, POLLOUT, until, stop_fd)) return 0;
         } else {
             return 0;
         }
@@ -125,7 +140,7 @@ static int send_all(int fd, const uint8_t *b, size_t n, int64_t until) {
     return 1;
 }
 
-static int recv_all(int fd, uint8_t *b, size_t n, int64_t until) {
+static int recv_all(int fd, uint8_t *b, size_t n, int64_t until, int stop_fd) {
     while (n > 0) {
         ssize_t k = recv(fd, b, n, 0);
         if (k > 0) {
@@ -134,7 +149,7 @@ static int recv_all(int fd, uint8_t *b, size_t n, int64_t until) {
         } else if (k < 0 && errno == EINTR) {
             continue;
         } else if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (!wait_for(fd, POLLIN, until)) return 0;
+            if (!wait_for(fd, POLLIN, until, stop_fd)) return 0;
         } else {
             return 0;
         }
@@ -161,10 +176,10 @@ static uint8_t receive(int fd) {
     size_t cwd_n = 0, n = 0, items = 0;
     int have_cwd = 0;
     uint8_t answer = 2;
-    if (!recv_all(fd, head, 4, until) || memcmp(head, "BAC1", 4) != 0) return 2;
+    if (!recv_all(fd, head, 4, until, g.stop[0]) || memcmp(head, "BAC1", 4) != 0) return 2;
     uint8_t *blob = malloc(BACT_BLOB_MAX);
     if (blob == NULL) return 2;
-    while (recv_all(fd, head, 5, until)) {
+    while (recv_all(fd, head, 5, until, g.stop[0])) {
         uint32_t len = (uint32_t)head[1] | (uint32_t)head[2] << 8 | (uint32_t)head[3] << 16 | (uint32_t)head[4] << 24;
         if (len > BACT_ITEM_MAX) break;
         if (head[0] == 'E') {
@@ -174,11 +189,11 @@ static uint8_t receive(int fd) {
             break;
         }
         if (head[0] == 'C' && !have_cwd && items == 0) {
-            if (!recv_all(fd, cwd, len, until)) break;
+            if (!recv_all(fd, cwd, len, until, g.stop[0])) break;
             cwd_n = len;
             have_cwd = 1;
         } else if (head[0] == 'A' && have_cwd && items < BACT_ARGS_MAX) {
-            if (!recv_all(fd, blob + n, len, until)) break;
+            if (!recv_all(fd, blob + n, len, until, g.stop[0])) break;
             if (bact_check_item(blob + n, len) != BACT_OK) break;
             n += len;
             blob[n++] = 0;
@@ -202,19 +217,28 @@ static void *serve(void *arg) {
             if (p[0].revents != 0) return NULL;
             continue;
         }
+#ifdef __linux__
+        int fd = accept4(g.listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
         int fd = accept(g.listen_fd, NULL, NULL);
+#endif
         if (fd < 0) {
             /* Out of descriptors, for one: don't spin. */
             nap();
             continue;
         }
         uid_t uid;
-        if (prepare(fd) == 0 && bact_peer_uid(fd, &uid) == 0 && uid == geteuid()) {
+#ifdef __linux__
+        int ready = 1;
+#else
+        int ready = prepare(fd) == 0;
+#endif
+        if (ready && bact_peer_uid(fd, &uid) == 0 && uid == geteuid()) {
             quiet(fd);
             uint8_t answer = 'H';
-            if (send_all(fd, &answer, 1, now_ms() + CLIENT_MS)) {
+            if (send_all(fd, &answer, 1, now_ms() + CLIENT_MS, g.stop[0])) {
                 answer = receive(fd);
-                (void)send_all(fd, &answer, 1, now_ms() + CLIENT_MS);
+                (void)send_all(fd, &answer, 1, now_ms() + CLIENT_MS, g.stop[0]);
             }
         }
         close(fd);
@@ -228,7 +252,8 @@ static int32_t try_lock(void) {
         struct stat a, b;
         int fd = open(g.lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return errno == EACCES || errno == ELOOP ? BACT_E_ACCESS : BACT_E_UNAVAILABLE;
-        if (fstat(fd, &a) != 0 || !S_ISREG(a.st_mode) || a.st_uid != geteuid()) {
+        if (fstat(fd, &a) != 0 || !S_ISREG(a.st_mode) || a.st_uid != geteuid() ||
+            ((a.st_mode & 077) != 0 && fchmod(fd, 0600) != 0)) {
             close(fd);
             return BACT_E_ACCESS;
         }
@@ -238,7 +263,7 @@ static int32_t try_lock(void) {
             close(fd);
             return busy ? 0 : BACT_E_UNAVAILABLE;
         }
-        if (stat(g.lock, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
+        if (lstat(g.lock, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) {
             g.lock_fd = fd;
             return 1;
         }
@@ -327,7 +352,7 @@ static int32_t forward(const uint8_t *args, size_t args_n, int64_t until) {
         return BACT_E_ACCESS;
     }
     uint8_t answer = 0xff;
-    if (!recv_all(fd, &answer, 1, until) || answer != 'H') {
+    if (!recv_all(fd, &answer, 1, until, -1) || answer != 'H') {
         close(fd);
         return BACT_NONE;
     }
@@ -337,6 +362,7 @@ static int32_t forward(const uint8_t *args, size_t args_n, int64_t until) {
     size_t cap = 4 + 5 * (BACT_ARGS_MAX + 2) + cwd_n + args_n;
     uint8_t *msg = malloc(cap);
     if (msg == NULL) {
+        bact_wipe(cwd, sizeof cwd);
         close(fd);
         return BACT_E_FAILED;
     }
@@ -348,8 +374,9 @@ static int32_t forward(const uint8_t *args, size_t args_n, int64_t until) {
         i += len + 1;
     }
     at = put(at, 'E', NULL, 0);
-    int sent = send_all(fd, msg, (size_t)(at - msg), until);
-    int answered = sent && recv_all(fd, &answer, 1, until);
+    int sent = send_all(fd, msg, (size_t)(at - msg), until, -1);
+    int answered = sent && recv_all(fd, &answer, 1, until, -1);
+    bact_wipe(cwd, sizeof cwd);
     bact_free(msg, cap);
     close(fd);
     if (answered) return answer == 0 ? BACT_FORWARDED : answer == 1 ? BACT_E_FULL : BACT_E_FAILED;
@@ -378,15 +405,26 @@ int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size
         if (now_ms() >= until) return BACT_E_TIMEOUT;
         nap();
     }
+    if (g_wake[0] < 0 && open_pipe(g_wake) != 0) {
+        drop_lock();
+        return BACT_E_FAILED;
+    }
+    if (args_n > 0) {
+        rc = bact_queue_push(NULL, 0, args, args_n, 1);
+        if (rc != BACT_OK) {
+            drop_lock();
+            return rc;
+        }
+    }
     rc = listen_here();
     if (rc != BACT_OK) {
+        bact_queue_clear();
         stop_listening();
         drop_lock();
         return rc;
     }
     g.held = 1;
     bact_primary_started();
-    if (args_n > 0) (void)bact_queue_push(NULL, 0, args, args_n, 1);
     return BACT_OK;
 }
 

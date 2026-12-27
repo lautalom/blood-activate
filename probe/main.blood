@@ -1,5 +1,7 @@
 /// Usage:
 ///   probe run APP_ID SCHEMES SECONDS [ARG...]   become primary and print events, or forward
+///   probe hold APP_ID SCHEMES SECONDS           become primary and sleep without draining
+///   probe reg-check SCHEME APP_ID               try register, then acquire with SCHEME://leak
 ///   probe register SCHEME APP_ID                print the state to keep
 ///   probe unregister SCHEME STATE_FILE
 ///   probe current SCHEME
@@ -69,10 +71,52 @@ priv fn run(a: Vec<str>) needs { activate.ActivationHost, std.os.Libc, std.sys.C
     say(["released"])?
 }
 
+priv fn hold(a: Vec<str>) needs { activate.ActivationHost, std.sys.Clock, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let seconds = std.num.parse_u64(a[3])?
+    for scheme in a[2].split(",") {
+        if !scheme.is_empty() { activate.ActivationHost.accept(scheme)? }
+    }
+    match activate.ActivationHost.acquire(a[1], [])? {
+        .Forwarded => {
+            say(["forwarded"])?
+            return
+        },
+        .Primary => say(["primary"])?,
+    }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < seconds * 1000000000u64 {
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    activate.ActivationHost.release()
+    say(["released"])?
+}
+
+priv fn reg_check(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeHost, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError } {
+    let reg = try activate.SchemeHost.register(a[1], a[2])
+    match reg {
+        .Ok(_) => say(["registered"])?,
+        .Err(e) => say(["err", "$e"])?,
+    }
+    match activate.ActivationHost.acquire(a[2], ["${a[1]}://leak"])? {
+        .Primary => {
+            match activate.ActivationHost.next() {
+                .Some(event) => say(["event", "$event"])?,
+                .None => say(["none"])?,
+            }
+            activate.ActivationHost.release()
+        },
+        .Forwarded => say(["forwarded"])?,
+    }
+}
+
 priv fn go(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeHost, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError, std.Malformed, std.Overflow } {
     let mode: str = if a.len() > 1u64 { a[0].clone() } else { "" }
     if mode == "run" && a.len() >= 4u64 {
         run(a)?
+    } else if mode == "hold" && a.len() == 4u64 {
+        hold(a)?
+    } else if mode == "reg-check" && a.len() == 3u64 {
+        reg_check(a)?
     } else if mode == "register" && a.len() == 3u64 {
         let old = activate.SchemeHost.register(a[1], a[2])?
         std.sys.Stdio.write_out(activate.PreviousHandler.to_text(old))?

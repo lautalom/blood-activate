@@ -194,3 +194,41 @@ test "memory: checks run before an injected error, which fires once" {
         assert ActivationHost.acquire("app", [])? == .Primary
     }
 }
+
+test "saved state rejects duplicate undo keys and control bytes" {
+    let dup = "blood-activate 1\ninstalled=i\nundo.file=mimeapps.list\nundo.file=other-mimeapps.list\n"
+    let bad_key = "blood-activate 1\ninstalled=i\nundo.BAD=x\n"
+    let bad_empty_key = "blood-activate 1\ninstalled=i\nundo.=x\n"
+    let ctrl_installed = "blood-activate 1\ninstalled=a\rb\n"
+    let ctrl_handler = "blood-activate 1\ninstalled=i\nhandler=a\rb\n"
+    let ctrl_file = "blood-activate 1\ninstalled=i\nundo.file=mimeapps.list\r\n"
+    let del_val = "blood-activate 1\ninstalled=i\nundo.line=x\x7fy\n"
+    for text in [dup, bad_key, bad_empty_key, ctrl_installed, ctrl_handler, ctrl_file, del_val] {
+        assert (try PreviousHandler.from_text(text)) is .Err(.InvalidState)
+    }
+    let cr_line = "blood-activate 1\ninstalled=i\nundo.line=x-scheme-handler/zulip=a.desktop;\r\nundo.file=mimeapps.list\n"
+    let parsed = PreviousHandler.from_text(cr_line)?
+    assert PreviousHandler.from_text(PreviousHandler.to_text(parsed))? == parsed
+}
+
+test "memory: launch validates cwd" {
+    provide { ActivationHost.Memory } {
+        let _ = ActivationHost.acquire("app", [])?
+        assert (try MemoryActivationCtrl.launch([], filled(8193))) is .Err(.TooLarge)
+        assert (try MemoryActivationCtrl.launch([], with_byte(10u8))) is .Err(.InvalidArgument)
+        assert (try MemoryActivationCtrl.launch([], with_byte(127u8))) is .Err(.InvalidArgument)
+        assert MemoryActivationCtrl.pending() == 0u64
+    }
+}
+
+test "memory: failed register does not accept scheme or overwrite handler" {
+    provide { ActivationHost.Memory } {
+        MemoryActivationCtrl.set_next_error(.Some(.Unsupported))
+        assert (try SchemeHost.register("zulip", "app")) is .Err(.Unsupported)
+        let _ = ActivationHost.acquire("app", ["zulip://nope"])?
+        assert ActivationHost.next() is .None
+        for i in 0u64..MAX_SCHEMES { ActivationHost.accept("s$i")? }
+        assert (try SchemeHost.register("zulip", "app")) is .Err(.Full)
+        assert SchemeHost.current_handler("zulip")? is .None
+    }
+}

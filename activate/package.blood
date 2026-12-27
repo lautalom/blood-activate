@@ -15,12 +15,12 @@ Package {
         }
         macos: Link {
             c_sources: ["c/common.c", "c/posix.c", "c/macos.m"]
-            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["AppKit", "Foundation"]
         }
         windows: Link {
             c_sources: ["c/common.c", "c/windows.c"]
-            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra", "-Werror"]
             libs: ["advapi32", "kernel32"]
         }
     }

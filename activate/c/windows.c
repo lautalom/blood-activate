@@ -17,13 +17,16 @@
 #include <windows.h>
 
 #include <aclapi.h>
+#include <limits.h>
 #include <sddl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
 #define CLIENT_MS 1000
-#define NAME_MAX_W 400
+#define SID_MAX_W 256
+#define NAME_MAX_W 128
 
 static struct {
     int held;
@@ -55,26 +58,33 @@ static TOKEN_USER *current_user(void) {
     return u;
 }
 
-/* Names hold the user and session: one instance for each desktop that a user is signed in to. */
+/* Names hash user, session and app id so they always stay well below Windows's 256-char pipe limit. */
 static int names(const uint8_t *app, size_t app_n, const wchar_t *sid, wchar_t *mutex, wchar_t *pipe) {
-    wchar_t id[BACT_APP_ID_MAX + 1];
+    uint8_t material[SID_MAX_W + 1 + 16 + 1 + BACT_APP_ID_MAX];
     DWORD session = 0;
-    for (size_t i = 0; i < app_n; i++) id[i] = app[i];
-    id[app_n] = 0;
+    size_t sid_len = wcslen(sid), at = 0;
+    if (sid_len == 0 || sid_len > SID_MAX_W) return 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 0;
-    if (wcslen(sid) > 200) return 0;
+    for (size_t i = 0; i < sid_len; i++) {
+        if (sid[i] == 0 || sid[i] > 127) return 0;
+        material[at++] = (uint8_t)sid[i];
+    }
+    material[at++] = 0;
+    int sn = snprintf((char *)material + at, 16, "%lu", (unsigned long)session);
+    if (sn <= 0 || sn >= 16) return 0;
+    at += (size_t)sn;
+    material[at++] = 0;
+    memcpy(material + at, app, app_n);
+    at += app_n;
+    char hex[65];
+    bact_sha256_hex(material, at, hex);
+    wchar_t tag[33];
+    for (int i = 0; i < 32; i++) tag[i] = (wchar_t)hex[i];
+    tag[32] = 0;
     wcscpy(mutex, L"Local\\blood-activate-");
-    wcscat(mutex, sid);
-    wcscat(mutex, L"-");
-    wcscat(mutex, id);
-    wchar_t num[16];
-    _ultow(session, num, 10);
+    wcscat(mutex, tag);
     wcscpy(pipe, L"\\\\.\\pipe\\blood-activate-");
-    wcscat(pipe, sid);
-    wcscat(pipe, L"-");
-    wcscat(pipe, num);
-    wcscat(pipe, L"-");
-    wcscat(pipe, id);
+    wcscat(pipe, tag);
     return 1;
 }
 
@@ -167,7 +177,7 @@ static DWORD WINAPI serve(void *arg) {
                 answer = receive(g.pipe, until);
                 /* Disconnecting drops unread bytes, so wait for the other side to close first. */
                 until = GetTickCount64() + CLIENT_MS;
-                if (transfer(g.pipe, 1, &answer, 1, NULL, until)) (void)transfer(g.pipe, 0, &answer, 1, g.stop, until);
+                if (transfer(g.pipe, 1, &answer, 1, g.stop, until)) (void)transfer(g.pipe, 0, &answer, 1, g.stop, until);
             }
         } else if (WaitForSingleObject(g.stop, 20) == WAIT_OBJECT_0) {
             break;
@@ -262,7 +272,7 @@ int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size
     int32_t rc = bact_check_blob(args, args_n, BACT_ARGS_MAX, NULL);
     if (rc != BACT_OK) return rc;
     if (g.held) return BACT_E_ALREADY;
-    wchar_t mutex[NAME_MAX_W], pipe[NAME_MAX_W], sddl[NAME_MAX_W * 2];
+    wchar_t mutex[NAME_MAX_W], pipe[NAME_MAX_W], sddl[SID_MAX_W * 2 + 64];
     LPWSTR sid = NULL;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, FALSE};
     TOKEN_USER *user = current_user();
@@ -278,6 +288,7 @@ int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size
         if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL))
             rc = BACT_NONE;
     }
+    int queued = 0;
     ULONGLONG until = GetTickCount64() + BACT_WAIT_MS;
     while (rc == BACT_NONE) {
         /* Having made the mutex is what counts, not owning it: ownership belongs to a thread and ends
@@ -285,6 +296,11 @@ int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size
         g.mutex = CreateMutexW(&sa, FALSE, mutex);
         DWORD err = GetLastError();
         if (g.mutex != NULL && err != ERROR_ALREADY_EXISTS) {
+            if (args_n > 0) {
+                rc = bact_queue_push(NULL, 0, args, args_n, 1);
+                if (rc != BACT_OK) break;
+                queued = 1;
+            }
             rc = listen_here(pipe, &sa);
             break;
         }
@@ -302,8 +318,8 @@ int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size
     free(user);
     if (rc == BACT_OK) {
         g.held = 1;
-        if (args_n > 0) (void)bact_queue_push(NULL, 0, args, args_n, 1);
     } else {
+        if (queued) bact_queue_clear();
         close_all();
     }
     return rc;
@@ -454,6 +470,7 @@ static int append_hex(uint8_t *out, size_t cap, size_t *at, const uint8_t *b, si
 static int hex(uint8_t c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
 
 static int to_utf8(const wchar_t *w, uint8_t *out, size_t cap) {
+    if (cap == 0 || cap > INT_MAX) return -1;
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, (char *)out, (int)cap, NULL, NULL);
     return n > 0 && bact_check_item(out, (size_t)n - 1) == BACT_OK ? n - 1 : -1;
 }
@@ -468,14 +485,26 @@ static int32_t put_back(const uint8_t *scheme, size_t scheme_n, const uint8_t *s
     /* The first pass only checks, so a damaged state changes nothing. */
     for (int pass = 0; pass < 2 && rc == BACT_OK; pass++) {
         unsigned seen = 0;
+        int saw_keys = 0;
         for (size_t at = 0; at < state_n;) {
             const uint8_t *line = state + at;
             size_t len = strlen((const char *)line);
             at += len + 1;
-            if (len == 11 && memcmp(line, "undo.keys=", 10) == 0 && hex(line[10]) >= 0) made = (unsigned)hex(line[10]) | 16;
+            if (len == 11 && memcmp(line, "undo.keys=", 10) == 0 && hex(line[10]) >= 0) {
+                if (saw_keys) {
+                    rc = BACT_E_STATE;
+                    break;
+                }
+                saw_keys = 1;
+                made = (unsigned)hex(line[10]) | 16;
+            }
             for (int i = 0; i < 5; i++) {
                 size_t head = strlen(VALUES[i].undo), n = 0;
                 if (len < head || memcmp(line, VALUES[i].undo, head) != 0) continue;
+                if (seen & (1u << i)) {
+                    rc = BACT_E_STATE;
+                    break;
+                }
                 /* Nothing: there was no value. Otherwise 8 digits of type, then the bytes. */
                 const uint8_t *h = line + head;
                 size_t digits = len - head;
@@ -493,6 +522,7 @@ static int32_t put_back(const uint8_t *scheme, size_t scheme_n, const uint8_t *s
                 key_path(scheme, scheme_n, VALUES[i].key, path);
                 rc = write_value(path, VALUES[i].name, type, digits == 0 ? NULL : data, (DWORD)n);
             }
+            if (rc != BACT_OK) break;
         }
         if (seen != 31 || made == 0) rc = rc == BACT_OK ? BACT_E_STATE : rc;
     }
@@ -505,8 +535,9 @@ static int32_t put_back(const uint8_t *scheme, size_t scheme_n, const uint8_t *s
 }
 
 /* `"<program>" "%1"`. The quotes keep a link one argument; a link can't hold a quote, since browsers
- * and Explorer encode it. */
-static wchar_t *our_command(void) {
+ * and Explorer encode it. A `%` in the executable path is rejected because ShellExecuteEx expands it. */
+static wchar_t *our_command(int32_t *err) {
+    *err = BACT_E_FAILED;
     wchar_t *w = malloc(PATH_W * sizeof(wchar_t));
     if (w == NULL) return NULL;
     w[0] = L'"';
@@ -515,36 +546,54 @@ static wchar_t *our_command(void) {
         free(w);
         return NULL;
     }
+    for (DWORD i = 0; i < n; i++) {
+        if (w[1 + i] == L'%') {
+            free(w);
+            *err = BACT_E_UNSUPPORTED;
+            return NULL;
+        }
+    }
     wcscpy(w + 1 + n, L"\" \"%1\"");
+    *err = BACT_OK;
     return w;
 }
 
 int32_t bact_scheme_register(const uint8_t *scheme, size_t scheme_n, const uint8_t *app, size_t app_n,
                              uint8_t *state, size_t cap, uint64_t *state_n) {
     wchar_t path[200];
-    size_t at = 0, old_n = 0;
+    size_t at = 0;
     unsigned made = 0;
+    int32_t cmd_err = BACT_OK;
     *state_n = 0;
     if (!bact_valid_scheme(scheme, scheme_n)) return BACT_E_SCHEME;
     if (!bact_valid_app_id(app, app_n)) return BACT_E_APP_ID;
-    wchar_t *command = our_command();
-    if (command == NULL) return BACT_E_FAILED;
-    if (is_marked(scheme, scheme_n, app, app_n)) {
-        int32_t rc = write_ours(scheme, scheme_n, app, app_n, command);
-        free(command);
-        return rc == BACT_OK ? BACT_E_REGISTERED : rc;
-    }
+    wchar_t *command = our_command(&cmd_err);
+    if (command == NULL) return cmd_err;
     value v = {0, 0, 0, malloc(VALUE_MAX + 2)};
     uint8_t *utf8 = malloc(BACT_ITEM_MAX + 1);
     int32_t rc = v.data == NULL || utf8 == NULL ? BACT_E_FAILED : BACT_OK;
     int n = rc == BACT_OK ? to_utf8(command, utf8, BACT_ITEM_MAX + 1) : -1;
-    int ok = n > 0 && append(state, cap, &at, "installed=", 10) && append(state, cap, &at, utf8, (size_t)n) &&
+    if (rc == BACT_OK && n <= 0) rc = BACT_E_FAILED;
+    if (rc == BACT_OK && is_marked(scheme, scheme_n, app, app_n)) {
+        rc = write_ours(scheme, scheme_n, app, app_n, command);
+        free(v.data);
+        free(utf8);
+        free(command);
+        return rc == BACT_OK ? BACT_E_REGISTERED : rc;
+    }
+    int ok = rc == BACT_OK && append(state, cap, &at, "installed=", 10) && append(state, cap, &at, utf8, (size_t)n) &&
              append(state, cap, &at, "\nundo.app=", 10) && append(state, cap, &at, app, app_n) &&
              append(state, cap, &at, "\n", 1);
-    if (ok && bact_scheme_current(scheme, scheme_n, utf8, BACT_ITEM_MAX, &(uint64_t){0}) == BACT_OK) {
-        old_n = strnlen((const char *)utf8, BACT_ITEM_MAX);
-        ok = append(state, cap, &at, "handler=", 8) && append(state, cap, &at, utf8, old_n) &&
-             append(state, cap, &at, "\n", 1);
+    if (ok) {
+        uint64_t cur_n = 0;
+        int32_t cur_rc = bact_scheme_current(scheme, scheme_n, utf8, BACT_ITEM_MAX, &cur_n);
+        if (cur_rc == BACT_OK) {
+            ok = append(state, cap, &at, "handler=", 8) && append(state, cap, &at, utf8, (size_t)cur_n) &&
+                 append(state, cap, &at, "\n", 1);
+        } else if (cur_rc != BACT_NONE) {
+            rc = cur_rc;
+            ok = 0;
+        }
     }
     for (int i = 0; i < 5 && ok && rc == BACT_OK; i++) {
         key_path(scheme, scheme_n, VALUES[i].key, path);
@@ -556,7 +605,7 @@ int32_t bact_scheme_register(const uint8_t *scheme, size_t scheme_n, const uint8
         }
         ok = ok && append(state, cap, &at, "\n", 1);
     }
-    if (rc == BACT_OK && !ok) rc = BACT_E_FAILED;
+    if (rc == BACT_OK && (!ok || at + 12 > cap)) rc = BACT_E_FAILED;
     for (int i = 0; i < 4 && rc == BACT_OK; i++) {
         HKEY k;
         DWORD how = 0;
@@ -592,16 +641,20 @@ int32_t bact_scheme_register(const uint8_t *scheme, size_t scheme_n, const uint8
 int32_t bact_scheme_unregister(const uint8_t *scheme, size_t scheme_n, const uint8_t *state, size_t state_n) {
     if (!bact_valid_scheme(scheme, scheme_n)) return BACT_E_SCHEME;
     if (state_n == 0 || state[state_n - 1] != 0) return BACT_E_STATE;
+    const uint8_t *app = NULL;
+    size_t app_n = 0;
     for (size_t at = 0; at < state_n;) {
         const uint8_t *line = state + at;
         size_t len = strlen((const char *)line);
         at += len + 1;
         if (len < 9 || memcmp(line, "undo.app=", 9) != 0) continue;
-        if (!bact_valid_app_id(line + 9, len - 9)) return BACT_E_STATE;
-        if (!is_marked(scheme, scheme_n, line + 9, len - 9)) return BACT_E_NOT_OWNER;
-        return put_back(scheme, scheme_n, state, state_n);
+        if (app != NULL || !bact_valid_app_id(line + 9, len - 9)) return BACT_E_STATE;
+        app = line + 9;
+        app_n = len - 9;
     }
-    return BACT_E_STATE;
+    if (app == NULL) return BACT_E_STATE;
+    if (!is_marked(scheme, scheme_n, app, app_n)) return BACT_E_NOT_OWNER;
+    return put_back(scheme, scheme_n, state, state_n);
 }
 
 /* What Explorer would run, from the merged view. Reading HKEY_CLASSES_ROOT includes the machine's own

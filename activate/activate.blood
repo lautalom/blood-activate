@@ -160,6 +160,24 @@ pub fn PreviousHandler.to_text(p: PreviousHandler) -> str {
     out
 }
 
+priv fn has_control_except(s: str, allow_cr: bool) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if allow_cr && b == 13u8 { continue }
+        if is_control(b) { return true }
+    }
+    false
+}
+
+priv fn valid_undo_key(key: str) -> bool {
+    if key.is_empty() { return false }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if !is_lower(b) && !is_digit(b) && b != 46u8 && b != 95u8 && b != 45u8 { return false }
+    }
+    true
+}
+
 /// Reads what `to_text` wrote.
 pub fn PreviousHandler.from_text(text: str) -> PreviousHandler fails { ActivationError } {
     if text.len() > MAX_STATE_BYTES || !text.ends_with("\n") { fail .InvalidState }
@@ -169,14 +187,25 @@ pub fn PreviousHandler.from_text(text: str) -> PreviousHandler fails { Activatio
     let installed: Option<str> = .None
     let handler: Option<str> = .None
     let undo: Vec<str> = []
+    let seen_keys: Vec<str> = []
     for i in 1u64..lines.len() {
         let line: view str = lines[i]
         if std.bytes.find_byte_opt(line, 0u8) is .Some(_) { fail .InvalidState }
         if line.starts_with("installed=") && installed is .None {
-            installed = .Some(line[10u64..line.len()].clone())
+            let val = line[10u64..line.len()].clone()
+            if has_control_except(val, false) { fail .InvalidState }
+            installed = .Some(move val)
         } else if line.starts_with("handler=") && handler is .None {
-            handler = .Some(line[8u64..line.len()].clone())
-        } else if line.starts_with("undo.") && line.contains("=") {
+            let val = line[8u64..line.len()].clone()
+            if has_control_except(val, false) { fail .InvalidState }
+            handler = .Some(move val)
+        } else if line.starts_with("undo.") {
+            let eq = line.find("=") ?? fail .InvalidState
+            let key = line[5u64..eq].clone()
+            let val = line[eq + 1u64..line.len()].clone()
+            if !valid_undo_key(key) || seen_keys.contains(key) { fail .InvalidState }
+            if has_control_except(val, key == "line") { fail .InvalidState }
+            seen_keys.push(move key)
             undo.push(line.to_owned())
         } else {
             fail .InvalidState
