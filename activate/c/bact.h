@@ -67,6 +67,7 @@ void bact_wake_clear(void);
 
 /* Called from Blood. */
 int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size_t args_n);
+int32_t bact_can_accept(const uint8_t *scheme, size_t n);
 int32_t bact_accept(const uint8_t *scheme, size_t n);
 /* BACT_OPENED: `out` is the link. BACT_LAUNCHED: `out` is the folder, then the arguments, each with a
  * NUL. BACT_E_SMALL: nothing was taken and `out_n` is the size needed. */

@@ -2,6 +2,7 @@
 ///   probe run APP_ID SCHEMES SECONDS [ARG...]   become primary and print events, or forward
 ///   probe hold APP_ID SCHEMES SECONDS           become primary and sleep without draining
 ///   probe reg-check SCHEME APP_ID               try register, then acquire with SCHEME://leak
+///   probe reg-full SCHEME APP_ID                fill 16 accepted schemes, then try register
 ///   probe register SCHEME APP_ID                print the state to keep
 ///   probe unregister SCHEME STATE_FILE
 ///   probe current SCHEME
@@ -109,6 +110,14 @@ priv fn reg_check(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeH
     }
 }
 
+priv fn reg_full(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeHost, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError } {
+    for i in 0u64..16u64 { activate.ActivationHost.accept("s$i")? }
+    match try activate.SchemeHost.register(a[1], a[2]) {
+        .Ok(_) => say(["registered"])?,
+        .Err(e) => say(["err", "$e"])?,
+    }
+}
+
 priv fn go(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeHost, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError, std.Malformed, std.Overflow } {
     let mode: str = if a.len() > 1u64 { a[0].clone() } else { "" }
     if mode == "run" && a.len() >= 4u64 {
@@ -117,6 +126,8 @@ priv fn go(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeHost, st
         hold(a)?
     } else if mode == "reg-check" && a.len() == 3u64 {
         reg_check(a)?
+    } else if mode == "reg-full" && a.len() == 3u64 {
+        reg_full(a)?
     } else if mode == "register" && a.len() == 3u64 {
         let old = activate.SchemeHost.register(a[1], a[2])?
         std.sys.Stdio.write_out(activate.PreviousHandler.to_text(old))?

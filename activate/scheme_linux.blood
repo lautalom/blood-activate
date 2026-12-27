@@ -37,6 +37,15 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() ?? ""
 }
 
+priv fn valid_desktop_token(s: str) -> bool {
+    if s.is_empty() || s.contains("..") { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_lower(b) && !is_digit(b) && b != 46u8 && b != 95u8 && b != 45u8 { return false }
+    }
+    true
+}
+
 priv fn find_dirs() -> Dirs needs { std.sys.Env } fails { ActivationError } {
     let home = absolute("HOME")
     let config: str = match absolute("XDG_CONFIG_HOME") {
@@ -55,7 +64,8 @@ priv fn find_dirs() -> Dirs needs { std.sys.Env } fails { ActivationError } {
     let names: Vec<str> = []
     let desktops = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
     for d in desktops.split(":") {
-        if !d.is_empty() && !d.contains("/") { names.push("${ascii_lower(d)}-mimeapps.list") }
+        let low = ascii_lower(d)
+        if valid_desktop_token(low) { names.push("$low-mimeapps.list") }
     }
     names.push("mimeapps.list")
     Dirs { config_home: move config, data_home: move data, lists: move lists, apps: move apps, names: move names }
@@ -172,11 +182,7 @@ priv fn linux_unregister(scheme: str, restore: PreviousHandler) needs { Activate
     if !id.ends_with(tail) { fail .InvalidState }
     if !((try validate_app_id(id[0u64..id.len() - tail.len()])) is .Ok(_)) { fail .InvalidState }
     let .Some(file) = undo_value(restore, "file") else { fail .InvalidState }
-    if file.contains("..") || !file.ends_with("mimeapps.list") { fail .InvalidState }
-    for i in 0u64..file.len() {
-        let b = file.byte(i)
-        if !is_lower(b) && !is_digit(b) && b != 46u8 && b != 95u8 && b != 45u8 { fail .InvalidState }
-    }
+    if !valid_desktop_token(file) || !file.ends_with("mimeapps.list") { fail .InvalidState }
     let path = "${dirs.config_home}/$file"
     let text = read_file(path)?
     match try mime_restore(text ?? "", scheme, restore) {

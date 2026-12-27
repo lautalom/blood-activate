@@ -450,6 +450,23 @@ class LinuxScheme(Case):
         self.assertEqual(self.current(), self.ours)
         self.assertTrue(victim.exists())
 
+    def test_full_schemes_refuses_register_without_touching_files(self):
+        r = self.probe("reg-full", "zulip", self.app)
+        lines = [json.loads(line) for line in r.stdout.splitlines()]
+        self.assertEqual(lines, [["err", "ActivationError.Full"]])
+        self.assertFalse(self.list.exists())
+        self.assertFalse((self.apps / self.ours).exists())
+
+    def test_weird_desktop_names_are_ignored(self):
+        self.env["XDG_CURRENT_DESKTOP"] = "bad desk:../evil:Testing"
+        special = self.config / "testing-mimeapps.list"
+        original = b"[Default Applications]\nx-scheme-handler/zulip=official.desktop\n"
+        special.write_bytes(original)
+        self.register()
+        self.assertEqual(self.current(), self.ours)
+        self.probe("unregister", "zulip", self.state)
+        self.assertEqual(special.read_bytes(), original)
+
 
 @unittest.skipUnless(WINDOWS, "registry")
 class WindowsScheme(Case):

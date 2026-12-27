@@ -222,6 +222,21 @@ void bact_queue_clear(void) {
     unlock();
 }
 
+int32_t bact_can_accept(const uint8_t *scheme, size_t n) {
+    if (!bact_valid_scheme(scheme, n)) return BACT_E_SCHEME;
+    int32_t rc = BACT_E_FULL;
+    lock();
+    for (size_t k = 0; k < g_scheme_count; k++) {
+        if (g_scheme_n[k] == n && memcmp(g_schemes[k], scheme, n) == 0) {
+            rc = BACT_OK;
+            break;
+        }
+    }
+    if (rc != BACT_OK && g_scheme_count < BACT_SCHEMES_MAX) rc = BACT_OK;
+    unlock();
+    return rc;
+}
+
 int32_t bact_accept(const uint8_t *scheme, size_t n) {
     if (!bact_valid_scheme(scheme, n)) return BACT_E_SCHEME;
     int32_t rc = BACT_OK;

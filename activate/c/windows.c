@@ -490,13 +490,14 @@ static int32_t put_back(const uint8_t *scheme, size_t scheme_n, const uint8_t *s
             const uint8_t *line = state + at;
             size_t len = strlen((const char *)line);
             at += len + 1;
-            if (len == 11 && memcmp(line, "undo.keys=", 10) == 0 && hex(line[10]) >= 0) {
-                if (saw_keys) {
+            if (len >= 10 && memcmp(line, "undo.keys=", 10) == 0) {
+                if (saw_keys || len != 11 || hex(line[10]) < 0) {
                     rc = BACT_E_STATE;
                     break;
                 }
                 saw_keys = 1;
                 made = (unsigned)hex(line[10]) | 16;
+                continue;
             }
             for (int i = 0; i < 5; i++) {
                 size_t head = strlen(VALUES[i].undo), n = 0;

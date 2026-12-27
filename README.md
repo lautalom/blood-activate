@@ -12,13 +12,13 @@ Version 0.1.0, for Blood 0.0.25. It has no UI dependency and no `std.Unsafe`; sy
 ```blood
 Dep {
     name: "activate"
-    source: .Git { url: "https://github.com/OWNER/blood-activate.git", tag: "v0.1.0", path: "activate" }
+    source: .Git { url: "https://github.com/lautalom/blood-activate.git", tag: "v0.1.0", path: "activate" }
     caps: [.Env]
     allow_ffi: true
 }
 ```
 
-`.Env` is for the `XDG_*` variables that locate the Linux configuration files. Replace `OWNER` with the account that hosts the repository.
+`.Env` is for the `XDG_*` variables that locate the Linux configuration files.
 
 ```blood
 pub fn main() -> u8 {
@@ -87,7 +87,7 @@ The lock ends with its process, so a primary that crashed or was killed is repla
 
 Linux: `register` changes one line in `mimeapps.list` under `$XDG_CONFIG_HOME`, or in the `<desktop>-mimeapps.list` that already sets the scheme. It writes `<app_id>-<scheme>-handler.desktop` in `$XDG_DATA_HOME/applications`. New files are created with mode `0600`; existing files keep their mode. Concurrent `mimeapps.list` edits from unrelated processes are not locked. `unregister` puts the line back as it was and leaves changes that others made since, though it removes our `.desktop` file on `NotOwner` too. When `APPIMAGE` is set to an executable absolute path, `register` records that path instead of `/proc/self/exe`. Programs whose path has a `%` can't be registered, because GLib doesn't start them from a desktop file.
 
-macOS: the socket name hashes `app_id` to 24 hex characters, so `app_id` up to 64 bytes works for usernames up to 46 bytes under macOS's 104-byte Unix socket path limit. A scheme must be declared under `CFBundleURLTypes` in the app's `Info.plist`. Otherwise `register` fails with `SchemeNotDeclared`, as it does for a program outside a bundle. Launch Services gives a scheme to the only installed app that declares it, so `AlreadyRegistered` is normal there. It has no call for "no handler", so when nobody had the scheme before, `unregister` leaves this app in place. While waiting on `NSWorkspace`, `register` pumps the default run loop on the main thread, so timers and UI callbacks can run re-entrantly. `open -n` starts a second process and sends the link to that one as an event. Its arguments are forwarded, the link is not.
+macOS: the socket name hashes `app_id` to 24 hex characters, so `app_id` up to 64 bytes works for usernames up to 46 bytes under macOS's 104-byte Unix socket path limit. A scheme must be declared under `CFBundleURLTypes` in the app's `Info.plist`. Otherwise `register` fails with `SchemeNotDeclared`, as it does for a program outside a bundle. Launch Services gives a scheme to the only installed app that declares it, so `AlreadyRegistered` is normal there. It has no call for "no handler", so when nobody had the scheme before, `unregister` leaves this app in place. While waiting on `NSWorkspace`, `register` pumps the default run loop on the main thread, so timers and UI callbacks can run re-entrantly. `acquire` and `release` install and remove the `kAEGetURL` handler synchronously on the main queue, so call them on the main thread (or only off-thread while the main queue is draining). `open -n` starts a second process and sends the link to that one as an event. Its arguments are forwarded, the link is not.
 
 Windows: mutex and pipe names use a 32-hex SHA-256 digest of the user SID, session id and `app_id`, keeping them well below the 256-character pipe limit. A handler chosen in Settings has priority over the registry keys that `register` writes. Programs whose path has a `%` are refused with `Unsupported`. An instance running as administrator can't be reached from a normal one, which gets `AccessDenied`.
 

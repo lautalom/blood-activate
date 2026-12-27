@@ -296,7 +296,6 @@ static int32_t listen_here(void) {
         if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) return BACT_E_ACCESS;
         if (unlink(g.sock) != 0) return BACT_E_ACCESS;
     }
-    if (g_wake[0] < 0 && open_pipe(g_wake) != 0) return BACT_E_FAILED;
     if (open_pipe(g.stop) != 0) return BACT_E_FAILED;
     g.listen_fd = open_socket();
     if (g.listen_fd < 0) return BACT_E_FAILED;

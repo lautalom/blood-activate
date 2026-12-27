@@ -101,7 +101,9 @@ pub service ActivationHost {
     ///
     /// Links in `args` with an accepted scheme also come back from `next` of a new primary, so a link
     /// that starts the app takes the same path as a later one. Call this before `ui.app.run`: on
-    /// macOS it is what catches the link that started the app.
+    /// macOS it is what catches the link that started the app. On macOS it installs the `kAEGetURL`
+    /// handler synchronously on the main queue, so call it on the main thread (or only off-thread
+    /// while the main queue is draining).
     fn acquire(app_id: str, args: [str]) -> AcquireResult fails { ActivationError }
     /// Lets links of `scheme` through as `Opened`. `SchemeHost.register` does this too, but only in
     /// the process that calls it, so an app that is registered calls `accept` at every start, before
@@ -113,7 +115,9 @@ pub service ActivationHost {
     /// read from it. `.None` on Windows, and when this is not the primary instance.
     fn poll_fd() -> Option<i32>
     /// Stops listening and lets another process become primary. Events not taken yet are lost, so
-    /// drain `next` first. Does nothing when this is not the primary instance.
+    /// drain `next` first. Does nothing when this is not the primary instance. On macOS it removes
+    /// the `kAEGetURL` handler synchronously on the main queue, so call it on the main thread (or
+    /// only off-thread while the main queue is draining).
     fn release()
 }
 
@@ -187,7 +191,7 @@ pub fn PreviousHandler.from_text(text: str) -> PreviousHandler fails { Activatio
     let installed: Option<str> = .None
     let handler: Option<str> = .None
     let undo: Vec<str> = []
-    let seen_keys: Vec<str> = []
+    let seen_keys = Map.new<str, bool>()
     for i in 1u64..lines.len() {
         let line: view str = lines[i]
         if std.bytes.find_byte_opt(line, 0u8) is .Some(_) { fail .InvalidState }
@@ -203,9 +207,9 @@ pub fn PreviousHandler.from_text(text: str) -> PreviousHandler fails { Activatio
             let eq = line.find("=") ?? fail .InvalidState
             let key = line[5u64..eq].clone()
             let val = line[eq + 1u64..line.len()].clone()
-            if !valid_undo_key(key) || seen_keys.contains(key) { fail .InvalidState }
+            if !valid_undo_key(key) || seen_keys.lookup(key) is .Some(_) { fail .InvalidState }
             if has_control_except(val, key == "line") { fail .InvalidState }
-            seen_keys.push(move key)
+            seen_keys.insert(move key, true)
             undo.push(line.to_owned())
         } else {
             fail .InvalidState

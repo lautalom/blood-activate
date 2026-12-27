@@ -4,6 +4,7 @@ namespace activate
 /// The C side. Provide it next to the layers, or use the `activate.Live` bundle.
 pub extern service ActivateSys {
     priv fn acquire(app_id: [u8], args: [u8]) -> i32 = "bact_acquire"
+    priv fn can_accept(scheme: [u8]) -> i32 = "bact_can_accept"
     priv fn accept(scheme: [u8]) -> i32 = "bact_accept"
     priv fn next(mut out: [u8], mut out_len: u64) -> i32 = "bact_next"
     priv fn poll_fd() -> i32 = "bact_poll_fd"
@@ -152,6 +153,7 @@ pub layer SchemeHost.Live: SchemeHost needs { ActivateSys, std.sys.Env } {
         validate_scheme(scheme)?
         validate_app_id(app_id)?
         if std.os.target() is .Wasm { fail .Unsupported }
+        check(ActivateSys.can_accept(scheme))?
         let saved: PreviousHandler = try {
             if std.os.target() is .Linux {
                 linux_register(scheme, app_id)?
