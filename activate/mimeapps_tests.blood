@@ -1,0 +1,67 @@
+/// Edits of `mimeapps.list` and the desktop file text.
+namespace activate
+
+priv const OURS: str = "app-zulip-handler.desktop"
+
+priv fn state_of(edit: MimeEdit) -> PreviousHandler {
+    PreviousHandler { handler: .None, installed: OURS, undo: edit.undo.clone() }
+}
+
+test "every edit is undone to the byte" {
+    for text in [
+        "",
+        "\n",
+        "[Default Applications]",
+        "[Default Applications]\n",
+        "[Default Applications]\ntext/html=a.desktop\n",
+        "[Default Applications]\r\nx-scheme-handler/zulip=old.desktop;b.desktop\r\ntext/html=a.desktop\r\n",
+        "[Default Applications]\n  x-scheme-handler/zulip  =  old.desktop  \n\n# end",
+        "[Default Applications]\nx-scheme-handler/zulip=",
+        "[Added Associations]\nx-scheme-handler/zulip=keep.desktop;\n",
+        "[Added Associations]\nx-scheme-handler/zulip=keep.desktop;",
+        "# é\n\n[Default Applications]\na=b\n\n[Default Applications]\nx-scheme-handler/zulip=second.desktop\n",
+        "[Default Applications]\nx-scheme-handler/zulip=1.desktop\nx-scheme-handler/zulip=2.desktop\n",
+    ] {
+        let edit = mime_set(text, "zulip", OURS)
+        assert mime_handlers(edit.text, SECTION, "zulip") == [OURS]
+        assert mime_restore(edit.text, "zulip", state_of(edit))? == text
+    }
+}
+
+test "undoing keeps what others changed since" {
+    let edit = mime_set("", "zulip", OURS)
+    let later = "${edit.text}text/html=new.desktop\n"
+    assert mime_restore(later, "zulip", state_of(edit))? == "[Default Applications]\ntext/html=new.desktop\n"
+}
+
+test "a line that another tool rewrote is still ours" {
+    let edit = mime_set("[Default Applications]\na=b\n", "zulip", OURS)
+    let text = edit.text.replace("=$OURS;", " = $OURS")
+    assert mime_restore(text, "zulip", state_of(edit))? == "[Default Applications]\na=b\n"
+}
+
+test "a line that is not ours any more is not touched" {
+    let edit = mime_set("", "zulip", OURS)
+    for text in ["", "[Default Applications]\nx-scheme-handler/zulip=other.desktop\n"] {
+        assert (try mime_restore(text, "zulip", state_of(edit))) is .Err(.NotOwner)
+    }
+}
+
+test "handlers are read from the right section and key" {
+    let text = "[Added Associations]\nx-scheme-handler/zulip=no.desktop\n[Default Applications]\n#x-scheme-handler/zulip=no.desktop\nx-scheme-handler/zulipx=no.desktop\nx-scheme-handler/zulip = a.desktop ; b.desktop;\n"
+    assert mime_handlers(text, SECTION, "zulip") == ["a.desktop", "b.desktop"]
+    assert mime_handlers(text, SECTION, "mumble").is_empty()
+}
+
+test "program paths are quoted for Exec" {
+    assert exec_quote("/opt/My App/x")? == "\"/opt/My App/x\""
+    assert (try exec_quote("/a%f")) is .Err(.Unsupported)
+    assert exec_quote("/a$$b`c\"d")? == "\"/a\\\\$$b\\\\`c\\\\\"d\""
+    assert exec_quote("/a\\b")? == "\"/a\\\\\\\\b\""
+    assert (try exec_quote("/a\nExec=evil")) is .Err(.InvalidArgument)
+}
+
+test "the desktop file" {
+    assert desktop_text("app", "zulip", "/bin/x")? == "[Desktop Entry]\nType=Application\nName=app\nNoDisplay=true\nExec=\"/bin/x\" %u\nMimeType=x-scheme-handler/zulip;\n"
+    assert desktop_id("app", "zulip") == OURS
+}

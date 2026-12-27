@@ -1,0 +1,190 @@
+/// `SchemeHost` on Linux, after the freedesktop.org "Association between MIME types and applications"
+/// specification 1.0.
+namespace activate
+
+priv struct Dirs {
+    config_home: str
+    data_home: str
+    /// Folders with `mimeapps.list` files, first wins.
+    lists: Vec<str>
+    /// Folders with desktop files, first wins.
+    apps: Vec<str>
+    /// `mimeapps.list`, after the ones for the running desktop.
+    names: Vec<str>
+}
+
+priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(v) = std.sys.Env.var(name) else { return .None }
+    if v.starts_with("/") { .Some(move v) } else { .None }
+}
+
+priv fn path_list(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
+    let text = std.sys.Env.var(name) ?? ""
+    if text.is_empty() { text = fallback.clone() }
+    let out: Vec<str> = []
+    for p in text.split(":") {
+        if p.starts_with("/") { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if is_upper(b) { b + 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn find_dirs() -> Dirs needs { std.sys.Env } fails { ActivationError } {
+    let home = absolute("HOME")
+    let config: str = match absolute("XDG_CONFIG_HOME") {
+        .Some(p) => move p,
+        .None => match home { .Some(h) => "$h/.config", .None => fail .Unavailable },
+    }
+    let data: str = match absolute("XDG_DATA_HOME") {
+        .Some(p) => move p,
+        .None => match home { .Some(h) => "$h/.local/share", .None => fail .Unavailable },
+    }
+    let lists: Vec<str> = [config.clone()]
+    for p in path_list("XDG_CONFIG_DIRS", "/etc/xdg") { lists.push(p.clone()) }
+    let apps: Vec<str> = ["$data/applications"]
+    for p in path_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share") { apps.push("$p/applications") }
+    for p in apps { lists.push(p.clone()) }
+    let names: Vec<str> = []
+    let desktops = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+    for d in desktops.split(":") {
+        if !d.is_empty() && !d.contains("/") { names.push("${ascii_lower(d)}-mimeapps.list") }
+    }
+    names.push("mimeapps.list")
+    Dirs { config_home: move config, data_home: move data, lists: move lists, apps: move apps, names: move names }
+}
+
+/// The text of a file, or `.None` when there is no such file.
+priv fn read_file(path: str) -> Option<str> needs { ActivateSys } fails { ActivationError } {
+    let size = 65536u64
+    loop {
+        let buf: Vec<u8> = Vec.filled<u8>(size, 0u8)
+        let len = 0u64
+        let rc = ActivateSys.file_read(path, mut buf, mut len)
+        if rc == RC_NONE { return .None }
+        if rc == -4i32 && size < MAX_FILE_BYTES {
+            size = MAX_FILE_BYTES
+            continue
+        }
+        check(rc)?
+        match try std.text.from_utf8_slice(buf[0u64..len]) {
+            .Ok(text) => return .Some(move text),
+            .Err(_) => fail .Failed,
+        }
+    }
+}
+
+/// For lookups: a file that can't be read counts as absent.
+priv fn read_or_empty(path: str) -> str needs { ActivateSys } {
+    let text: Option<str> = try { read_file(path)? } catch { _ => .None }
+    text ?? ""
+}
+
+/// Whether a desktop file with this id is installed. An id `a-b.desktop` can also be `a/b.desktop`.
+priv fn is_installed(dirs: Dirs, id: str) -> bool needs { ActivateSys } {
+    if id.starts_with("/") || id.contains("..") { return false }
+    let name = id.clone()
+    loop {
+        for dir in dirs.apps {
+            if !read_or_empty("$dir/$name").is_empty() { return true }
+        }
+        let dash = name.find("-") ?? return false
+        name = "${name[0u64..dash]}/${name[dash + 1u64..name.len()]}"
+    }
+}
+
+priv fn linux_current(scheme: str) -> Option<str> needs { ActivateSys, std.sys.Env } fails { ActivationError } {
+    let dirs = find_dirs()?
+    for dir in dirs.lists {
+        for name in dirs.names {
+            for id in mime_handlers(read_or_empty("$dir/$name"), SECTION, scheme) {
+                if is_installed(dirs, id) { return .Some(id.clone()) }
+            }
+        }
+    }
+    // No default is set: an installed program that lists the scheme is used.
+    for dir in dirs.apps {
+        for id in mime_handlers(read_or_empty("$dir/mimeinfo.cache"), CACHE_SECTION, scheme) {
+            if is_installed(dirs, id) { return .Some(id.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn linux_register(scheme: str, app_id: str) -> PreviousHandler needs { ActivateSys, std.sys.Env } fails { ActivationError } {
+    let dirs = find_dirs()?
+    let id = desktop_id(app_id, scheme)
+    let old = linux_current(scheme)?
+    // The desktop's own list is read before `mimeapps.list`, so a scheme set there is changed there.
+    let file: str = "mimeapps.list"
+    let before: Option<str> = .None
+    for name in dirs.names {
+        let text = read_file("${dirs.config_home}/$name")?
+        let set = !mime_handlers(text ?? "", SECTION, scheme).is_empty()
+        if set || name == "mimeapps.list" {
+            file = name.clone()
+            before = move text
+            break
+        }
+    }
+    let exe: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let len = 0u64
+    check(ActivateSys.exe_path(mut exe, mut len))?
+    let path = (try std.text.from_utf8_slice(exe[0u64..len])).ok() ?? fail .InvalidArgument
+    let launcher = "${dirs.data_home}/applications/$id"
+    let text = before ?? ""
+    let entry = desktop_text(app_id, scheme, path)?
+    let named = mime_handlers(text, SECTION, scheme)
+    if named.len() > 0u64 && named[0] == id {
+        check(ActivateSys.file_write(launcher, entry))?
+        fail .AlreadyRegistered
+    }
+    let edit = mime_set(text, scheme, id)
+    edit.undo.push("undo.file=$file")
+    if before is .None { edit.undo.push("undo.created=1") }
+    let state = PreviousHandler { handler: move old, installed: id.clone(), undo: edit.undo.clone() }
+    // What can't be read back later must not be written now.
+    if !((try PreviousHandler.from_text(PreviousHandler.to_text(state))) is .Ok(_)) { fail .Failed }
+    check(ActivateSys.file_write(launcher, entry))?
+    let rc = ActivateSys.file_write("${dirs.config_home}/$file", edit.text)
+    if rc != RC_OK {
+        let _ = ActivateSys.file_remove(launcher)
+        fail error_of(rc)
+    }
+    state
+}
+
+priv fn linux_unregister(scheme: str, restore: PreviousHandler) needs { ActivateSys, std.sys.Env } fails { ActivationError } {
+    let dirs = find_dirs()?
+    // The state may come from a settings file, so its names are checked before they become paths.
+    let tail = "-$scheme-handler.desktop"
+    let id = restore.installed.clone()
+    if !id.ends_with(tail) { fail .InvalidState }
+    if !((try validate_app_id(id[0u64..id.len() - tail.len()])) is .Ok(_)) { fail .InvalidState }
+    let .Some(file) = undo_value(restore, "file") else { fail .InvalidState }
+    if file.contains("/") || !file.ends_with("mimeapps.list") { fail .InvalidState }
+    let path = "${dirs.config_home}/$file"
+    let text = read_file(path)?
+    match try mime_restore(text ?? "", scheme, restore) {
+        .Ok(after) => {
+            if after.is_empty() && undo_value(restore, "created") is .Some(_) {
+                check(ActivateSys.file_remove(path))?
+            } else {
+                check(ActivateSys.file_write(path, after))?
+            }
+        },
+        .Err(e) => {
+            if e is .NotOwner { let _ = ActivateSys.file_remove("${dirs.data_home}/applications/$id") }
+            fail e
+        },
+    }
+    let rc = ActivateSys.file_remove("${dirs.data_home}/applications/$id")
+    if rc != RC_NONE { check(rc)? }
+}

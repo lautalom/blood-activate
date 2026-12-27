@@ -1,0 +1,207 @@
+/// App activation (`namespace activate`): a second launch hands its arguments and links to the
+/// instance that is already running, and an app can register itself for a URL scheme and later
+/// put the previous handler back.
+///
+/// Links often carry one-time sign-in tokens. No error in this package holds text from outside, and
+/// `std.Show` for [[ActivationEvent]] hides the payload.
+namespace activate
+
+/// Longest link, argument or working directory accepted, in bytes.
+pub const MAX_ITEM_BYTES: u64 = 8192u64
+
+/// Most arguments one launch can forward.
+pub const MAX_ARGS: u64 = 64u64
+
+/// Longest application id, in bytes.
+pub const MAX_APP_ID_BYTES: u64 = 64u64
+
+/// Longest scheme name, in bytes.
+pub const MAX_SCHEME_BYTES: u64 = 64u64
+
+/// Most schemes one process can accept.
+pub const MAX_SCHEMES: u64 = 16u64
+
+/// Launches and links that wait for `ActivationHost.next` before new ones are refused.
+pub const MAX_PENDING: u64 = 64u64
+
+/// Failure of an activation call. No variant carries text from a link or an argument.
+@derive(Copy, Eq, Show)
+pub enum ActivationError {
+    /// The id is empty, too long, has `..`, starts with a mark, or has a byte outside `A-Za-z0-9._-`.
+    InvalidAppId,
+    /// The scheme does not match `[a-z][a-z0-9+.-]*`, or has fewer than 2 or more than 64 bytes.
+    InvalidScheme,
+    /// An argument holds a NUL or another ASCII control byte.
+    InvalidArgument,
+    /// An argument is longer than `MAX_ITEM_BYTES`, or there are more than `MAX_ARGS`.
+    TooLarge,
+    /// This process is the primary instance already.
+    AlreadyAcquired,
+    /// This process is not the primary instance.
+    NotAcquired,
+    /// The primary instance did not answer in time.
+    Timeout,
+    /// The primary instance has `MAX_PENDING` launches waiting, or `MAX_SCHEMES` schemes are accepted.
+    Full,
+    /// The other end of the connection belongs to another user, or the system refused access.
+    AccessDenied,
+    /// This app handles the scheme already, and links do reach it. Keep the `PreviousHandler` from the
+    /// first registration. On macOS this is normal for the only installed app that declares a scheme.
+    AlreadyRegistered,
+    /// Another handler took the scheme since, so there is nothing of ours to undo.
+    NotOwner,
+    /// macOS: the running program is not in a bundle whose `Info.plist` declares the scheme.
+    SchemeNotDeclared,
+    /// The text given to `PreviousHandler.from_text` is not one that `to_text` wrote.
+    InvalidState,
+    /// The system has no private folder for the lock and socket, or its path is too long.
+    Unavailable,
+    /// The platform has no support for this. Linux: also a program path with `%` in it, which desktop
+    /// files can't name.
+    Unsupported,
+    /// The system reported another failure.
+    Failed,
+}
+
+/// What `ActivationHost.acquire` found.
+@derive(Copy, Eq, Show)
+pub enum AcquireResult {
+    /// This is the only instance. It keeps running and drains `ActivationHost.next`.
+    Primary,
+    /// Another instance took over the arguments. This process should exit with status 0.
+    Forwarded,
+}
+
+/// Something for the primary instance to act on. All of it is untrusted: any website can open a link.
+@derive(Eq)
+pub enum ActivationEvent {
+    /// A link whose scheme this process accepts.
+    Opened { url: str },
+    /// The app was started again. `args` leaves out links that came as `Opened`. `cwd` is empty when
+    /// the folder is unknown or its name can't be sent.
+    Launched { args: Vec<str>, cwd: str },
+}
+
+impl std.Show for ActivationEvent {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Opened { .. } => s.push("Opened(<redacted>)"),
+            .Launched { args, .. } => {
+                s.push("Launched(")
+                s.push_u64(args.len())
+                s.push(" args, <redacted>)")
+            },
+        }
+    }
+}
+
+/// One instance per user, and what later launches hand to it.
+pub service ActivationHost {
+    /// Becomes the primary instance, or hands `args` and the working folder to the one there is.
+    ///
+    /// Links in `args` with an accepted scheme also come back from `next` of a new primary, so a link
+    /// that starts the app takes the same path as a later one. Call this before `ui.app.run`: on
+    /// macOS it is what catches the link that started the app.
+    fn acquire(app_id: str, args: [str]) -> AcquireResult fails { ActivationError }
+    /// Lets links of `scheme` through as `Opened`. `SchemeHost.register` does this too, but only in
+    /// the process that calls it, so an app that is registered calls `accept` at every start, before
+    /// the first `next`: links of other schemes are dropped there.
+    fn accept(scheme: str) fails { ActivationError }
+    /// The next event, or `.None`. Never waits.
+    fn next() -> Option<ActivationEvent>
+    /// A descriptor that is readable while events wait, for `ui.app`'s `Shell.fd`. Only `next` may
+    /// read from it. `.None` on Windows, and when this is not the primary instance.
+    fn poll_fd() -> Option<i32>
+    /// Stops listening and lets another process become primary. Events not taken yet are lost, so
+    /// drain `next` first. Does nothing when this is not the primary instance.
+    fn release()
+}
+
+/// URL scheme registration for the current user.
+pub service SchemeHost {
+    /// Makes this program the handler of `scheme`. Save what it returns: it is the only way back.
+    /// When it fails with `AlreadyRegistered` it still updates the program's path, if that changed.
+    fn register(scheme: str, app_id: str) -> PreviousHandler fails { ActivationError }
+    /// Undoes `register`. Fails with `NotOwner` if another handler took over since, and leaves that one
+    /// in place.
+    fn unregister(scheme: str, restore: PreviousHandler) fails { ActivationError }
+    /// The handler of `scheme`: a desktop file id on Linux, a command on Windows and a bundle id on
+    /// macOS.
+    fn current_handler(scheme: str) -> Option<str> fails { ActivationError }
+}
+
+/// What handled a scheme before `SchemeHost.register`, with what is needed to put it back.
+@derive(Eq)
+pub struct PreviousHandler {
+    /// The handler there was, in the form of `SchemeHost.current_handler`.
+    pub handler: Option<str>,
+    /// The name this app got as a handler, in the same form.
+    pub installed: str,
+    priv undo: Vec<str>,
+}
+
+priv const STATE_HEADER: str = "blood-activate 1"
+priv const MAX_STATE_BYTES: u64 = 262144u64
+
+/// Text to keep in the app's settings until `unregister`, maybe in a later run.
+pub fn PreviousHandler.to_text(p: PreviousHandler) -> str {
+    let out: str = STATE_HEADER.clone()
+    out.push("\ninstalled=")
+    out.push(p.installed)
+    if p.handler is .Some(h) {
+        out.push("\nhandler=")
+        out.push(h)
+    }
+    for line in p.undo {
+        out.push("\n")
+        out.push(line)
+    }
+    out.push("\n")
+    out
+}
+
+/// Reads what `to_text` wrote.
+pub fn PreviousHandler.from_text(text: str) -> PreviousHandler fails { ActivationError } {
+    if text.len() > MAX_STATE_BYTES || !text.ends_with("\n") { fail .InvalidState }
+    let body: str = text[0u64..text.len() - 1u64].clone()
+    let lines: Vec<str> = body.split("\n")
+    if lines.len() < 2u64 || lines[0] != STATE_HEADER { fail .InvalidState }
+    let installed: Option<str> = .None
+    let handler: Option<str> = .None
+    let undo: Vec<str> = []
+    for i in 1u64..lines.len() {
+        let line: view str = lines[i]
+        if std.bytes.find_byte_opt(line, 0u8) is .Some(_) { fail .InvalidState }
+        if line.starts_with("installed=") && installed is .None {
+            installed = .Some(line[10u64..line.len()].clone())
+        } else if line.starts_with("handler=") && handler is .None {
+            handler = .Some(line[8u64..line.len()].clone())
+        } else if line.starts_with("undo.") && line.contains("=") {
+            undo.push(line.to_owned())
+        } else {
+            fail .InvalidState
+        }
+    }
+    let .Some(name) = move installed else { fail .InvalidState }
+    if name.is_empty() { fail .InvalidState }
+    PreviousHandler { handler: move handler, installed: move name, undo: move undo }
+}
+
+priv fn undo_value(p: PreviousHandler, key: str) -> Option<str> {
+    let start = "undo.$key="
+    for line in p.undo {
+        if line.starts_with(start) { return .Some(line[start.len()..line.len()].clone()) }
+    }
+    .None
+}
+
+/// The lines of `p` as the C side takes them: each with a NUL.
+priv fn state_blob(p: PreviousHandler) -> Vec<u8> {
+    let out = std.bytes.of_str("installed=${p.installed}")
+    out.push(0u8)
+    for line in p.undo {
+        out.push_bytes(line)
+        out.push(0u8)
+    }
+    out
+}

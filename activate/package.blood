@@ -1,0 +1,27 @@
+/// `activate`: one running instance per user, launch arguments and links forwarded to it, and opt-in
+/// URL scheme registration that can be undone. No UI dependency and no `std.Unsafe`.
+Package {
+    name: "activate"
+    version: "0.1.0"
+    // The XDG variables, for `SchemeHost.Live` on Linux.
+    caps: [.Env]
+    ffi: Ffi {
+        symbols: ["bact_*"]
+        common: Link { include_dirs: ["c"] }
+        linux: Link {
+            c_sources: ["c/common.c", "c/posix.c", "c/linux.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/common.c", "c/posix.c", "c/macos.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "Foundation"]
+        }
+        windows: Link {
+            c_sources: ["c/common.c", "c/windows.c"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            libs: ["advapi32", "kernel32"]
+        }
+    }
+}

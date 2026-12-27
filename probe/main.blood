@@ -1,0 +1,104 @@
+/// Usage:
+///   probe run APP_ID SCHEMES SECONDS [ARG...]   become primary and print events, or forward
+///   probe register SCHEME APP_ID                print the state to keep
+///   probe unregister SCHEME STATE_FILE
+///   probe current SCHEME
+///
+/// `run` prints one JSON array a line and stops at the argument `--quit` in a later launch.
+namespace probe
+
+priv fn say(words: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0u64..words.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str(mut out, words[i])
+    }
+    out.push_str("]\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Waits up to `ms` for the descriptor. Without one it just sleeps, which is what a Windows app's timer
+/// amounts to.
+priv fn wait(fd: Option<i32>, ms: i32) -> bool needs { std.os.Libc, std.sys.Clock } {
+    if !(std.os.target() is .Windows) {
+        if fd is .Some(n) {
+            let batch = std.os.poll_batch(n, std.os.POLLIN)
+            return (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), ms) ?? 0i32) > 0i32
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(20))
+    true
+}
+
+priv fn run(a: Vec<str>) needs { activate.ActivationHost, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let seconds = std.num.parse_u64(a[3])?
+    for scheme in a[2].split(",") {
+        if !scheme.is_empty() { activate.ActivationHost.accept(scheme)? }
+    }
+    let rest: Vec<str> = a.slice(4u64, a.len())
+    match activate.ActivationHost.acquire(a[1], rest)? {
+        .Forwarded => {
+            say(["forwarded"])?
+            return
+        },
+        .Primary => say(["primary"])?,
+    }
+    let fd = activate.ActivationHost.poll_fd()
+    let start = std.sys.Clock.now()
+    let going = true
+    while going && std.sys.Clock.now() - start < seconds * 1000000000u64 {
+        if !wait(fd, 100i32) { continue }
+        let any = false
+        loop {
+            let .Some(event) = activate.ActivationHost.next() else { break }
+            any = true
+            match event {
+                .Opened { url } => say(["opened", url.clone()])?,
+                .Launched { args, cwd } => {
+                    let words: Vec<str> = ["launched", cwd.clone()]
+                    for x in args { words.push(x.clone()) }
+                    say(words)?
+                    if args.contains("--quit") { going = false }
+                },
+            }
+        }
+        if any && fd is .Some(_) { say([if wait(fd, 0i32) { "still readable" } else { "drained" }])? }
+    }
+    activate.ActivationHost.release()
+    say(["released"])?
+}
+
+priv fn go(a: Vec<str>) needs { activate.ActivationHost, activate.SchemeHost, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { activate.ActivationError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let mode: str = if a.len() > 1u64 { a[0].clone() } else { "" }
+    if mode == "run" && a.len() >= 4u64 {
+        run(a)?
+    } else if mode == "register" && a.len() == 3u64 {
+        let old = activate.SchemeHost.register(a[1], a[2])?
+        std.sys.Stdio.write_out(activate.PreviousHandler.to_text(old))?
+    } else if mode == "unregister" && a.len() == 3u64 {
+        let old = activate.PreviousHandler.from_text(std.sys.Fs.read_text(a[2])?)?
+        activate.SchemeHost.unregister(a[1], old)?
+    } else if mode == "current" && a.len() == 2u64 {
+        say(["current", activate.SchemeHost.current_handler(a[1])? ?? ""])?
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, activate.Live } {
+        try {
+            go(std.os.args())?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 3u8,
+            std.Malformed { .. } => 2u8,
+            std.Overflow { .. } => 2u8,
+            e => {
+                std.sys.Stdio.eprintln("probe: $e")
+                1u8
+            },
+        }
+    }
+}

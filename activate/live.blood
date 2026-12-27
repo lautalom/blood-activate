@@ -1,0 +1,186 @@
+/// The layers that talk to the system, through the C in `c/`.
+namespace activate
+
+/// The C side. Provide it next to the layers, or use the `activate.Live` bundle.
+pub extern service ActivateSys {
+    priv fn acquire(app_id: [u8], args: [u8]) -> i32 = "bact_acquire"
+    priv fn accept(scheme: [u8]) -> i32 = "bact_accept"
+    priv fn next(mut out: [u8], mut out_len: u64) -> i32 = "bact_next"
+    priv fn poll_fd() -> i32 = "bact_poll_fd"
+    priv fn release() = "bact_release"
+    priv fn scheme_register(scheme: [u8], app_id: [u8], mut state: [u8], mut state_len: u64) -> i32 = "bact_scheme_register"
+    priv fn scheme_unregister(scheme: [u8], state: [u8]) -> i32 = "bact_scheme_unregister"
+    priv fn scheme_current(scheme: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bact_scheme_current"
+    priv fn file_read(path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "bact_file_read"
+    priv fn file_write(path: [u8], data: [u8]) -> i32 = "bact_file_write"
+    priv fn file_remove(path: [u8]) -> i32 = "bact_file_remove"
+    priv fn exe_path(mut out: [u8], mut out_len: u64) -> i32 = "bact_exe_path"
+}
+
+/// Everything a program needs next to `std.sys.Host`.
+pub bundle Live = { ActivateSys, ActivationHost.Live, SchemeHost.Live }
+
+priv const RC_OK: i32 = 0i32
+priv const RC_FORWARDED: i32 = 1i32
+priv const RC_NONE: i32 = 2i32
+priv const RC_OPENED: i32 = 3i32
+priv const RC_SMALL: i32 = -17i32
+priv const MAX_FILE_BYTES: u64 = 1048576u64
+
+priv fn error_of(rc: i32) -> ActivationError {
+    match rc {
+        -1i32 => .InvalidAppId,
+        -2i32 => .InvalidScheme,
+        -3i32 => .InvalidArgument,
+        -4i32 => .TooLarge,
+        -5i32 => .AlreadyAcquired,
+        -6i32 => .NotAcquired,
+        -7i32 => .Timeout,
+        -8i32 => .Full,
+        -9i32 => .AccessDenied,
+        -10i32 => .AlreadyRegistered,
+        -11i32 => .NotOwner,
+        -12i32 => .SchemeNotDeclared,
+        -13i32 => .InvalidState,
+        -14i32 => .Unavailable,
+        -15i32 => .Unsupported,
+        _ => .Failed,
+    }
+}
+
+priv fn check(rc: i32) fails { ActivationError } {
+    if rc != RC_OK { fail error_of(rc) }
+}
+
+priv fn args_blob(args: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in args {
+        out.push_bytes(a)
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn wipe(mut b: Vec<u8>) {
+    for x in mut b { x = 0u8 }
+    std.Vec.zeroize(mut b)
+}
+
+/// The folder and arguments of a launch, each ended by a NUL. `.None` when an argument is not UTF-8:
+/// this package never sends that.
+priv fn launched_of(b: [u8]) -> Option<ActivationEvent> {
+    let cwd: Option<str> = .None
+    let args: Vec<str> = []
+    let from = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 {
+            let text: Option<str> = (try std.text.from_utf8_slice(b[from..i])).ok()
+            if cwd is .None {
+                cwd = .Some(text ?? "")
+            } else {
+                args.push(text?)
+            }
+            from = i + 1u64
+        }
+    }
+    .Some(.Launched { args: move args, cwd: move cwd ?? "" })
+}
+
+/// The system's single instance: a lock and a Unix socket on Linux and macOS, a mutex and a named pipe
+/// on Windows.
+pub layer ActivationHost.Live: ActivationHost needs { ActivateSys } {
+    fn acquire(app_id: str, args: [str]) -> AcquireResult fails { ActivationError } {
+        validate_app_id(app_id)?
+        validate_args(args)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let blob = args_blob(args)
+        let rc = ActivateSys.acquire(app_id, blob)
+        wipe(mut blob)
+        if rc == RC_FORWARDED { return .Forwarded }
+        check(rc)?
+        .Primary
+    }
+
+    fn accept(scheme: str) fails { ActivationError } {
+        validate_scheme(scheme)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        check(ActivateSys.accept(scheme))?
+    }
+
+    fn next() -> Option<ActivationEvent> {
+        if std.os.target() is .Wasm { return .None }
+        let size = MAX_ITEM_BYTES
+        loop {
+            let buf: Vec<u8> = Vec.filled<u8>(size, 0u8)
+            let len = 0u64
+            let rc = ActivateSys.next(mut buf, mut len)
+            if rc == RC_SMALL {
+                size = len
+                continue
+            }
+            if rc < RC_OPENED || len > buf.len() { return .None }
+            let event: Option<ActivationEvent> = if rc == RC_OPENED {
+                match try std.text.from_utf8_slice(buf[0u64..len]) {
+                    .Ok(url) => .Some(.Opened { url: move url }),
+                    .Err(_) => .None,
+                }
+            } else {
+                launched_of(buf[0u64..len])
+            }
+            wipe(mut buf)
+            if event is .Some(_) { return move event }
+        }
+    }
+
+    fn poll_fd() -> Option<i32> {
+        if std.os.target() is .Wasm { return .None }
+        let fd = ActivateSys.poll_fd()
+        if fd < 0i32 { .None } else { .Some(fd) }
+    }
+
+    fn release() {
+        if std.os.target() is .Wasm { return }
+        ActivateSys.release()
+    }
+}
+
+/// The system's scheme handlers: `mimeapps.list` and a desktop file on Linux, `NSWorkspace` on macOS,
+/// `HKEY_CURRENT_USER\Software\Classes` on Windows.
+pub layer SchemeHost.Live: SchemeHost needs { ActivateSys, std.sys.Env } {
+    fn register(scheme: str, app_id: str) -> PreviousHandler fails { ActivationError } {
+        validate_scheme(scheme)?
+        validate_app_id(app_id)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        check(ActivateSys.accept(scheme))?
+        if std.os.target() is .Linux { return linux_register(scheme, app_id)? }
+        let buf: Vec<u8> = Vec.filled<u8>(MAX_STATE_BYTES, 0u8)
+        let len = 0u64
+        check(ActivateSys.scheme_register(scheme, app_id, mut buf, mut len))?
+        if len == 0u64 || len > buf.len() { fail .Failed }
+        let lines = (try std.text.from_utf8_slice(buf[0u64..len])).ok() ?? fail .Failed
+        PreviousHandler.from_text("$STATE_HEADER\n$lines")?
+    }
+
+    fn unregister(scheme: str, restore: PreviousHandler) fails { ActivationError } {
+        validate_scheme(scheme)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        if std.os.target() is .Linux { return linux_unregister(scheme, restore)? }
+        check(ActivateSys.scheme_unregister(scheme, state_blob(restore)))?
+    }
+
+    fn current_handler(scheme: str) -> Option<str> fails { ActivationError } {
+        validate_scheme(scheme)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        if std.os.target() is .Linux { return linux_current(scheme)? }
+        let buf: Vec<u8> = Vec.filled<u8>(MAX_STATE_BYTES, 0u8)
+        let len = 0u64
+        let rc = ActivateSys.scheme_current(scheme, mut buf, mut len)
+        if rc == RC_NONE { return .None }
+        check(rc)?
+        if len > buf.len() { fail .Failed }
+        match try std.text.from_utf8_slice(buf[0u64..len]) {
+            .Ok(name) => .Some(move name),
+            .Err(_) => fail .Failed,
+        }
+    }
+}

@@ -1,0 +1,196 @@
+/// Checks, bounds, redaction, saved state, and both services in memory.
+namespace activate
+
+priv fn filled(n: u64) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.resize(n, 97u8)
+    raw.to_str() ?? ""
+}
+
+priv fn with_byte(b: u8) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("zulip://a")
+    raw.push_byte(b)
+    raw.push_str("b")
+    raw.to_str() ?? ""
+}
+
+test "application ids" {
+    for id in ["a", "org.example.App", "my_app-2", "9lives", filled(64)] { validate_app_id(id)? }
+    for id in ["", ".", "..", ".hidden", "-x", "a..b", "a/b", "a\\b", "../a", "a b", "a\nb", "é", filled(65)] {
+        assert (try validate_app_id(id)) is .Err(.InvalidAppId)
+    }
+}
+
+test "scheme names" {
+    for s in ["zulip", "ab", "web+x", "a1.b-c", filled(64)] { validate_scheme(s)? }
+    for s in ["", "a", "1a", "+a", "Zulip", "zu lip", "zulip:", "a/b", "a;b", "a=b", "a\nb", filled(65)] {
+        assert (try validate_scheme(s)) is .Err(.InvalidScheme)
+    }
+}
+
+test "items are capped at 8 KiB and hold no control bytes" {
+    validate_item("")?
+    validate_item(filled(8192))?
+    validate_item("zulip://example/é")?
+    assert (try validate_item(filled(8193))) is .Err(.TooLarge)
+    for i in 0u64..32u64 { assert (try validate_item(with_byte(i.to_u8()))) is .Err(.InvalidArgument) }
+    assert (try validate_item(with_byte(127u8))) is .Err(.InvalidArgument)
+}
+
+test "argument counts are capped" {
+    let args: Vec<str> = []
+    for _ in 0u64..64u64 { args.push("x") }
+    validate_args(args)?
+    args.push("x")
+    assert (try validate_args(args)) is .Err(.TooLarge)
+}
+
+test "a link needs the whole scheme name and a colon" {
+    assert has_scheme("zulip://x", "zulip")
+    assert has_scheme("ZuLiP:x", "zulip")
+    assert !has_scheme("zulip", "zulip")
+    assert !has_scheme("zulipx://x", "zulip")
+    assert !has_scheme("xzulip://x", "zulip")
+    assert !has_scheme(" zulip://x", "zulip")
+    assert !has_scheme("--open=zulip://x", "zulip")
+}
+
+test "events and errors print nothing from outside" {
+    let link: ActivationEvent = .Opened { url: "zulip://login?otp=SECRET" }
+    let launch: ActivationEvent = .Launched { args: ["--token=SECRET", "b"], cwd: "/home/SECRET" }
+    assert "$link" == "Opened(<redacted>)"
+    assert "$launch" == "Launched(2 args, <redacted>)"
+    provide { ActivationHost.Memory } {
+        let bad = "zulip://login?otp=SECRET\n"
+        match try ActivationHost.acquire("app", [bad]) {
+            .Ok(_) => assert false,
+            .Err(e) => assert "$e" == "ActivationError.InvalidArgument",
+        }
+    }
+}
+
+test "saved state survives a round trip and damage is refused" {
+    let full = PreviousHandler {
+        handler: .Some("old.desktop")
+        installed: "app-zulip-handler.desktop"
+        undo: ["undo.line=x-scheme-handler/zulip = old.desktop ;\r", "undo.file=mimeapps.list"]
+    }
+    assert PreviousHandler.from_text(PreviousHandler.to_text(full))? == full
+    let none = PreviousHandler { handler: .None, installed: "i", undo: [] }
+    assert PreviousHandler.from_text(PreviousHandler.to_text(none))? == none
+    let good = PreviousHandler.to_text(full)
+    for text in ["", "\n", "blood-activate 1\n", "blood-activate 2\ninstalled=i\n", "blood-activate 1\nhandler=x\n",
+        "blood-activate 1\ninstalled=\n", "blood-activate 1\ninstalled=i", "${good}junk\n", "${good}installed=j\n"] {
+        assert (try PreviousHandler.from_text(text)) is .Err(.InvalidState)
+    }
+}
+
+test "memory: the first instance is primary and may not acquire twice" {
+    provide { ActivationHost.Memory } {
+        assert ActivationHost.acquire("app", [])? == .Primary
+        assert (try ActivationHost.acquire("app", [])) is .Err(.AlreadyAcquired)
+        assert ActivationHost.next() is .None
+        assert ActivationHost.poll_fd() is .None
+        ActivationHost.release()
+        assert ActivationHost.acquire("app", [])? == .Primary
+    }
+}
+
+test "memory: a second instance forwards" {
+    provide { ActivationHost.Memory } {
+        MemoryActivationCtrl.set_other_instance(true)
+        assert ActivationHost.acquire("app", ["zulip://x", "-v"])? == .Forwarded
+        assert MemoryActivationCtrl.forwarded() == [["zulip://x", "-v"]]
+        assert ActivationHost.next() is .None
+        assert (try MemoryActivationCtrl.launch([], "/")) is .Err(.NotAcquired)
+    }
+}
+
+test "memory: links come out as Opened, the rest as Launched" {
+    provide { ActivationHost.Memory } {
+        ActivationHost.accept("zulip")?
+        let _ = ActivationHost.acquire("app", ["zulip://cold", "--flag"])?
+        MemoryActivationCtrl.launch(["-a", "ZULIP://one", "b", "zulip://two"], "/tmp")?
+        MemoryActivationCtrl.launch(["zulip://three"], "/tmp")?
+        MemoryActivationCtrl.launch([], "/home")?
+        MemoryActivationCtrl.open_url("zulip://four")?
+        assert MemoryActivationCtrl.pending() == 5u64
+        assert ActivationHost.next() == .Some(.Opened { url: "zulip://cold" })
+        assert ActivationHost.next() == .Some(.Opened { url: "ZULIP://one" })
+        assert ActivationHost.next() == .Some(.Opened { url: "zulip://two" })
+        assert ActivationHost.next() == .Some(.Launched { args: ["-a", "b"], cwd: "/tmp" })
+        assert ActivationHost.next() == .Some(.Opened { url: "zulip://three" })
+        assert ActivationHost.next() == .Some(.Launched { args: [], cwd: "/home" })
+        assert ActivationHost.next() == .Some(.Opened { url: "zulip://four" })
+        assert ActivationHost.next() is .None
+    }
+}
+
+test "memory: links of other schemes never come out as Opened" {
+    provide { ActivationHost.Memory } {
+        let _ = ActivationHost.acquire("app", ["zulip://early"])?
+        MemoryActivationCtrl.open_url("https://example.org")?
+        MemoryActivationCtrl.launch(["file:///etc/passwd"], "/")?
+        ActivationHost.accept("mumble")?
+        assert ActivationHost.next() == .Some(.Launched { args: ["file:///etc/passwd"], cwd: "/" })
+        assert ActivationHost.next() is .None
+    }
+}
+
+test "memory: the queue and the scheme list are bounded" {
+    provide { ActivationHost.Memory } {
+        let _ = ActivationHost.acquire("app", [])?
+        for _ in 0u64..MAX_PENDING { MemoryActivationCtrl.launch([], "/")? }
+        assert (try MemoryActivationCtrl.launch([], "/")) is .Err(.Full)
+        let _ = ActivationHost.next()
+        MemoryActivationCtrl.launch([], "/")?
+        for i in 0u64..MAX_SCHEMES { ActivationHost.accept("s$i")? }
+        ActivationHost.accept("s0")?
+        assert (try ActivationHost.accept("more")) is .Err(.Full)
+    }
+}
+
+test "memory: register, then restore" {
+    provide { ActivationHost.Memory } {
+        MemoryActivationCtrl.set_handler("zulip", .Some("official.desktop"))
+        let old = SchemeHost.register("zulip", "app")?
+        assert old.handler == .Some("official.desktop")
+        assert SchemeHost.current_handler("zulip")? == .Some(old.installed.clone())
+        assert (try SchemeHost.register("zulip", "app")) is .Err(.AlreadyRegistered)
+        let saved = PreviousHandler.from_text(PreviousHandler.to_text(old))?
+        SchemeHost.unregister("zulip", saved)?
+        assert SchemeHost.current_handler("zulip")? == .Some("official.desktop")
+        assert (try SchemeHost.unregister("zulip", saved)) is .Err(.NotOwner)
+    }
+}
+
+test "memory: a scheme nobody had goes back to nobody" {
+    provide { ActivationHost.Memory } {
+        let old = SchemeHost.register("zulip", "app")?
+        assert old.handler is .None
+        SchemeHost.unregister("zulip", old)?
+        assert SchemeHost.current_handler("zulip")? is .None
+    }
+}
+
+test "memory: a handler that took over is left alone" {
+    provide { ActivationHost.Memory } {
+        let old = SchemeHost.register("zulip", "app")?
+        MemoryActivationCtrl.set_handler("zulip", .Some("other.desktop"))
+        assert (try SchemeHost.unregister("zulip", old)) is .Err(.NotOwner)
+        assert SchemeHost.current_handler("zulip")? == .Some("other.desktop")
+    }
+}
+
+test "memory: checks run before an injected error, which fires once" {
+    provide { ActivationHost.Memory } {
+        MemoryActivationCtrl.set_next_error(.Some(.AccessDenied))
+        assert (try ActivationHost.acquire("../x", [])) is .Err(.InvalidAppId)
+        assert (try ActivationHost.accept("X")) is .Err(.InvalidScheme)
+        assert (try SchemeHost.register("zulip", "a/b")) is .Err(.InvalidAppId)
+        assert (try SchemeHost.current_handler("x")) is .Err(.InvalidScheme)
+        assert (try ActivationHost.acquire("app", [])) is .Err(.AccessDenied)
+        assert ActivationHost.acquire("app", [])? == .Primary
+    }
+}

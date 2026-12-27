@@ -1,0 +1,125 @@
+/// Edits of a `mimeapps.list` that can be undone to the byte, and the text of the desktop file.
+/// Pure: `live.blood` reads and writes the files.
+namespace activate
+
+priv const SECTION: str = "[Default Applications]"
+priv const CACHE_SECTION: str = "[MIME Cache]"
+
+/// A changed file and the lines for `PreviousHandler`.
+priv struct MimeEdit { text: str, undo: Vec<str> }
+
+/// Name of the desktop file for one scheme. It is separate from the app's own launcher, so it never
+/// hides one that a package installed.
+priv fn desktop_id(app_id: str, scheme: str) -> str { "$app_id-$scheme-handler.desktop" }
+
+priv fn line_end(text: str, from: u64) -> u64 { text.find_from("\n", from) ?? text.len() }
+
+/// Where the line that sets `key` in the default section starts and ends. The last one counts, as in
+/// GLib. `header` is where the section's first line ends.
+@derive(Copy)
+priv struct Place { header: Option<u64>, line: Option<(u64, u64)> }
+
+priv fn locate(text: str, section: str, key: str) -> Place {
+    let place = Place { header: .None, line: .None }
+    let inside = false
+    let at = 0u64
+    while at < text.len() {
+        let end = line_end(text, at)
+        let line = text[at..end].trim()
+        if line.starts_with("[") {
+            inside = line == section
+            if inside && place.header is .None { place.header = .Some(end) }
+        } else if inside {
+            let eq = line.find("=") ?? 0u64
+            if eq > 0u64 && line[0u64..eq].trim() == key { place.line = .Some((at, end)) }
+        }
+        at = end + 1u64
+    }
+    place
+}
+
+/// The desktop files that `text` names for `scheme`, best first.
+priv fn mime_handlers(text: str, section: str, scheme: str) -> Vec<str> {
+    let .Some(range) = locate(text, section, "x-scheme-handler/$scheme").line else { return [] }
+    let line: str = text[range.0..range.1].clone()
+    let eq = line.find("=") ?? return []
+    let names: str = line[eq + 1u64..line.len()].clone()
+    let out: Vec<str> = []
+    for name in names.split(";") {
+        if !name.trim().is_empty() { out.push(name.trim().clone()) }
+    }
+    out
+}
+
+priv fn mime_set(text: str, scheme: str, id: str) -> MimeEdit {
+    let key = "x-scheme-handler/$scheme"
+    let ours = "$key=$id;"
+    let place = locate(text, SECTION, key)
+    if place.line is .Some(range) {
+        let old: view str = text[range.0..range.1]
+        return MimeEdit {
+            text: "${text[0u64..range.0]}$ours${text[range.1..text.len()]}"
+            undo: ["undo.line=$old"]
+        }
+    }
+    if place.header is .Some(end) {
+        return MimeEdit {
+            text: "${text[0u64..end]}\n$ours${text[end..text.len()]}"
+            undo: ["undo.insert=1"]
+        }
+    }
+    let gap = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    MimeEdit { text: "$text$gap$SECTION\n$ours\n", undo: ["undo.section=${gap.len()}"] }
+}
+
+/// Undoes `mime_set`, leaving every other byte alone. Fails with `NotOwner` if the line is not ours.
+priv fn mime_restore(text: str, scheme: str, p: PreviousHandler) -> str fails { ActivationError } {
+    let key = "x-scheme-handler/$scheme"
+    let .Some(range) = locate(text, SECTION, key).line else { fail .NotOwner }
+    if mime_handlers(text, SECTION, scheme) != [p.installed.clone()] { fail .NotOwner }
+    if undo_value(p, "line") is .Some(old) {
+        return "${text[0u64..range.0]}$old${text[range.1..text.len()]}"
+    }
+    if undo_value(p, "section") is .Some(gap) {
+        let added = "$SECTION\n$key=${p.installed};\n"
+        if text.ends_with(added) {
+            let keep = text.len() - added.len()
+            let cut = if gap == "1" && keep > 0u64 { keep - 1u64 } else { keep }
+            return text[0u64..cut].clone()
+        }
+        // Somebody added to the section since: only our line goes.
+    } else if !(undo_value(p, "insert") is .Some(_)) {
+        fail .InvalidState
+    }
+    // A line that is not the first always has the newline before it.
+    let from = if range.0 > 0u64 { range.0 - 1u64 } else { 0u64 }
+    "${text[0u64..from]}${text[range.1..text.len()]}"
+}
+
+/// Quotes a program path for `Exec`: once for the argument, once for the desktop file's own escapes.
+/// A `%` is refused. The specification writes it `%%`, but GLib looks for a program of that name.
+priv fn exec_quote(path: str) -> str fails { ActivationError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if is_control(b) { fail .InvalidArgument }
+        if b == 92u8 {
+            out.push_str("\\\\\\\\")
+        } else if b == 34u8 || b == 96u8 || b == 36u8 {
+            out.push_str("\\\\")
+            out.push_byte(b)
+        } else if b == 37u8 {
+            fail .Unsupported
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidArgument }
+}
+
+priv fn desktop_text(app_id: str, scheme: str, exe: str) -> str fails { ActivationError } {
+    let exec = exec_quote(exe)?
+    "[Desktop Entry]\nType=Application\nName=$app_id\nNoDisplay=true\nExec=$exec %u\nMimeType=x-scheme-handler/$scheme;\n"
+}

@@ -1,0 +1,62 @@
+/// Checks on everything that crosses the boundary. The C side repeats them.
+namespace activate
+
+priv fn is_lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+priv fn is_upper(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+priv fn is_control(b: u8) -> bool { b < 32u8 || b == 127u8 }
+
+/// Checks an application id, such as `org.example.app`: it becomes part of file and object names.
+pub fn validate_app_id(app_id: str) fails { ActivationError } {
+    let n = app_id.len()
+    if n == 0u64 || n > MAX_APP_ID_BYTES || app_id.contains("..") { fail .InvalidAppId }
+    for i in 0u64..n {
+        let b = app_id.byte(i)
+        let plain = is_lower(b) || is_upper(b) || is_digit(b)
+        let mark = b == 46u8 || b == 95u8 || b == 45u8
+        if !plain && (i == 0u64 || !mark) { fail .InvalidAppId }
+    }
+}
+
+/// Checks a scheme name, without the colon. Upper case is refused; links are compared without case.
+pub fn validate_scheme(scheme: str) fails { ActivationError } {
+    let n = scheme.len()
+    if n < 2u64 || n > MAX_SCHEME_BYTES { fail .InvalidScheme }
+    for i in 0u64..n {
+        let b = scheme.byte(i)
+        let mark = b == 43u8 || b == 46u8 || b == 45u8
+        if !is_lower(b) && (i == 0u64 || (!is_digit(b) && !mark)) { fail .InvalidScheme }
+    }
+}
+
+/// Checks one argument or link.
+pub fn validate_item(item: str) fails { ActivationError } {
+    if item.len() > MAX_ITEM_BYTES { fail .TooLarge }
+    for i in 0u64..item.len() {
+        if is_control(item.byte(i)) { fail .InvalidArgument }
+    }
+}
+
+priv fn validate_args(args: [str]) fails { ActivationError } {
+    if args.len() > MAX_ARGS { fail .TooLarge }
+    for a in args { validate_item(a)? }
+}
+
+/// Whether `item` is a link of `scheme`: the name, in any case, then a colon.
+pub fn has_scheme(item: str, scheme: str) -> bool {
+    let n = scheme.len()
+    if item.len() <= n || item.byte(n) != 58u8 { return false }
+    for i in 0u64..n {
+        let b = item.byte(i)
+        let low = if is_upper(b) { b + 32u8 } else { b }
+        if low != scheme.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_accepted(item: str, schemes: Vec<str>) -> bool {
+    for s in schemes {
+        if has_scheme(item, s) { return true }
+    }
+    false
+}

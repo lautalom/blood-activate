@@ -1,0 +1,8 @@
+/// `probe`: a small program over `activate`, for `tests/integration.py`. It prints links, which a real
+/// app must never do.
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [Dep { name: "activate", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+}
