@@ -116,6 +116,10 @@ python3 tests/integration.py out/probe
 
 The integration tests start real processes. On Linux they use temporary XDG folders and leave the user's own `mimeapps.list` alone.
 
+## Feedback and issues
+
+Report bugs in [Issues](https://github.com/lautalom/blood-activate/issues) and post feature ideas in [Discussions](https://github.com/lautalom/blood-activate/discussions). Code contributions are not accepted; do not open pull requests (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+
 ## License
 
 MIT or Apache-2.0, at your option.
