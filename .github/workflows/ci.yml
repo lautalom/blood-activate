@@ -3,7 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'LICENSE-*'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'LICENSE-*'
 
 permissions:
   contents: read
@@ -26,20 +34,77 @@ jobs:
           persist-credentials: false
       # Reads the version from workspace.blood.
       - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
-      - name: Tools that the Linux scheme tests compare with
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y xdg-utils libglib2.0-bin desktop-file-utils
-      - run: blood check
-      - run: blood test
-      - run: mkdir -p out && blood build probe.main --dev -o out/probe
-      - run: python3 tests/integration.py out/probe -v
-      - name: Address and thread sanitizers
+
+      - name: Check, test, build, and install tools (Linux)
         if: runner.os == 'Linux'
         run: |
-          blood build probe.main --asan -o out/probe-asan
-          blood build probe.main --tsan -o out/probe-tsan
-          python3 tests/integration.py out/probe-asan
-          python3 tests/integration.py out/probe-tsan
+          set -euo pipefail
+          (
+            missing=()
+            command -v xdg-mime >/dev/null || missing+=(xdg-utils)
+            command -v gio >/dev/null || missing+=(libglib2.0-bin)
+            command -v desktop-file-validate >/dev/null || missing+=(desktop-file-utils)
+            if ((${#missing[@]} > 0)); then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -qq "${missing[@]}"
+            fi
+          ) >/tmp/apt-tools.log 2>&1 &
+          apt_pid=$!
+
+          blood check
+          blood test
+          mkdir -p out
+          blood build probe.main --dev -o out/probe &
+          p1=$!
+          blood build probe.main --asan -o out/probe-asan &
+          p2=$!
+          blood build probe.main --tsan -o out/probe-tsan &
+          p3=$!
+
+          rc=0
+          wait "$p1" || rc=1
+          wait "$p2" || rc=1
+          wait "$p3" || rc=1
+          if ! wait "$apt_pid"; then
+            cat /tmp/apt-tools.log
+            rc=1
+          fi
+          exit "$rc"
+
+      - name: Run integration tests in parallel (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python3 tests/integration.py out/probe -v >/tmp/it-dev.log 2>&1 &
+          t1=$!
+          python3 tests/integration.py out/probe-asan -v >/tmp/it-asan.log 2>&1 &
+          t2=$!
+          python3 tests/integration.py out/probe-tsan -v >/tmp/it-tsan.log 2>&1 &
+          t3=$!
+
+          rc=0
+          wait "$t1" || rc=1
+          wait "$t2" || rc=1
+          wait "$t3" || rc=1
+
+          echo "=== dev ==="
+          cat /tmp/it-dev.log
+          echo "=== asan ==="
+          cat /tmp/it-asan.log
+          echo "=== tsan ==="
+          cat /tmp/it-tsan.log
+          exit "$rc"
+
+      - name: Check, test, and build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          blood check
+          blood test
+          mkdir -p out && blood build probe.main --dev -o out/probe
+
+      - name: Run integration tests (macOS)
+        if: runner.os == 'macOS'
+        run: python3 tests/integration.py out/probe -v
 
   windows:
     runs-on: windows-2025
