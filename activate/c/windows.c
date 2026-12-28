@@ -58,6 +58,14 @@ static TOKEN_USER *current_user(void) {
     return u;
 }
 
+static void wappend(wchar_t *dst, size_t cap, size_t *at, const wchar_t *src) {
+    size_t n = wcslen(src);
+    if (*at + n >= cap) n = cap - *at - 1;
+    if (n > 0) memcpy(dst + *at, src, n * sizeof(wchar_t));
+    *at += n;
+    dst[*at] = 0;
+}
+
 /* Names hash user, session and app id so they always stay well below Windows's 256-char pipe limit. */
 static int names(const uint8_t *app, size_t app_n, const wchar_t *sid, wchar_t *mutex, wchar_t *pipe) {
     uint8_t material[SID_MAX_W + 1 + 16 + 1 + BACT_APP_ID_MAX];
@@ -81,10 +89,11 @@ static int names(const uint8_t *app, size_t app_n, const wchar_t *sid, wchar_t *
     wchar_t tag[33];
     for (int i = 0; i < 32; i++) tag[i] = (wchar_t)hex[i];
     tag[32] = 0;
-    wcscpy(mutex, L"Local\\blood-activate-");
-    wcscat(mutex, tag);
-    wcscpy(pipe, L"\\\\.\\pipe\\blood-activate-");
-    wcscat(pipe, tag);
+    size_t mat = 0, pat = 0;
+    wappend(mutex, NAME_MAX_W, &mat, L"Local\\blood-activate-");
+    wappend(mutex, NAME_MAX_W, &mat, tag);
+    wappend(pipe, NAME_MAX_W, &pat, L"\\\\.\\pipe\\blood-activate-");
+    wappend(pipe, NAME_MAX_W, &pat, tag);
     return 1;
 }
 
@@ -280,11 +289,12 @@ int32_t bact_acquire(const uint8_t *app, size_t app_n, const uint8_t *args, size
     rc = BACT_E_FAILED;
     if (ConvertSidToStringSidW(user->User.Sid, &sid) && names(app, app_n, sid, mutex, pipe)) {
         /* Owned by this user, open to this user alone, nothing inherited. */
-        wcscpy(sddl, L"O:");
-        wcscat(sddl, sid);
-        wcscat(sddl, L"D:P(A;;GA;;;");
-        wcscat(sddl, sid);
-        wcscat(sddl, L")");
+        size_t sat = 0, scap = sizeof sddl / sizeof sddl[0];
+        wappend(sddl, scap, &sat, L"O:");
+        wappend(sddl, scap, &sat, sid);
+        wappend(sddl, scap, &sat, L"D:P(A;;GA;;;");
+        wappend(sddl, scap, &sat, sid);
+        wappend(sddl, scap, &sat, L")");
         if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL))
             rc = BACT_NONE;
     }
@@ -359,11 +369,11 @@ typedef struct {
 } value;
 
 static void key_path(const uint8_t *scheme, size_t n, int key, wchar_t out[200]) {
-    wcscpy(out, L"Software\\Classes\\");
-    size_t at = wcslen(out);
-    for (size_t i = 0; i < n; i++) out[at++] = scheme[i];
+    size_t at = 0;
+    wappend(out, 200, &at, L"Software\\Classes\\");
+    for (size_t i = 0; i < n && at + 1 < 200; i++) out[at++] = scheme[i];
     out[at] = 0;
-    wcscat(out, KEYS[key]);
+    wappend(out, 200, &at, KEYS[key]);
 }
 
 static int32_t reg_error(LSTATUS e) {
@@ -438,7 +448,7 @@ static int32_t write_ours(const uint8_t *scheme, size_t scheme_n, const uint8_t 
     for (size_t i = 0; i < app_n; i++) name[4 + i] = mark[i] = app[i];
     name[4 + app_n] = 0;
     mark[app_n] = L' ';
-    wcscpy(mark + app_n + 1, command);
+    memcpy(mark + app_n + 1, command, (len + 1) * sizeof(wchar_t));
     key_path(scheme, scheme_n, 0, top);
     key_path(scheme, scheme_n, 3, cmd);
     int32_t rc = write_text(top, L"", name);
@@ -554,7 +564,7 @@ static wchar_t *our_command(int32_t *err) {
             return NULL;
         }
     }
-    wcscpy(w + 1 + n, L"\" \"%1\"");
+    memcpy(w + 1 + n, L"\" \"%1\"", 7 * sizeof(wchar_t));
     *err = BACT_OK;
     return w;
 }
