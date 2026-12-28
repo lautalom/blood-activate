@@ -3,25 +3,52 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'README.md'
-      - 'CONTRIBUTING.md'
-      - 'LICENSE-*'
   pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'CONTRIBUTING.md'
-      - 'LICENSE-*'
+  workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # No checkout: unix and windows wait only on this to skip docs-only PRs while still emitting ci-pass.
+  scope:
+    name: scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - name: Determine whether build and test jobs are required
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            # A renamed file counts under both its old and its new path.
+            if changed="$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.number }}/files" --jq '.[] | .filename, .previous_filename // empty')"; then
+              if [[ -n "$changed" ]]; then
+                non_doc="$(printf '%s\n' "$changed" | grep -vE '^(docs/|[^/]+\.md$|LICENSE-[^/]+$)' || true)"
+                if [[ -z "$non_doc" ]]; then
+                  code=false
+                fi
+              fi
+            else
+              echo "could not list changed files; running build and test jobs" >&2
+            fi
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
+          echo "build and test jobs required: $code"
+
   unix:
+    needs: [scope]
+    if: needs.scope.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +127,8 @@ jobs:
         run: python3 tests/integration.py out/probe -v
 
   windows:
+    needs: [scope]
+    if: needs.scope.outputs.code == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     defaults:
@@ -133,3 +162,33 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           blood build probe.main --dev -o out\probe.exe
       - run: python tests/integration.py out/probe.exe -v
+
+  ci-pass:
+    name: ci-pass
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [scope, unix, windows]
+    if: always()
+    steps:
+      - name: Check aggregated CI result
+        run: |
+          set -euo pipefail
+          scope="${{ needs.scope.result }}"
+          code="${{ needs.scope.outputs.code }}"
+          unix_res="${{ needs.unix.result }}"
+          win_res="${{ needs.windows.result }}"
+          echo "scope=$scope code=$code unix=$unix_res windows=$win_res"
+          if [[ "$scope" != "success" ]]; then
+            echo "scope did not succeed (scope=$scope)" >&2
+            exit 1
+          fi
+          if [[ "$code" != "true" && "$code" != "false" ]]; then
+            echo "unexpected scope output (code=$code)" >&2
+            exit 1
+          fi
+          for res in "$unix_res" "$win_res"; do
+            if [[ "$res" != "success" ]] && [[ "$code" == "true" || "$res" != "skipped" ]]; then
+              echo "CI job did not succeed (unix=$unix_res windows=$win_res)" >&2
+              exit 1
+            fi
+          done
