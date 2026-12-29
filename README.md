@@ -1,5 +1,7 @@
 # blood-activate
 
+[![BloodPkg](https://bloodpkg.org/badge/lautalom/blood-activate.svg)](https://bloodpkg.org/pkg/lautalom/blood-activate/)
+
 App activation for desktop programs written in [Blood](https://github.com/anomalyco/blood):
 
 - One running instance per user. A second launch hands its arguments, links and working folder to the first and exits.
